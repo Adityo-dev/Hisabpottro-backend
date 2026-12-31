@@ -10,6 +10,7 @@ import {
 import { uuidParamSchema } from '../../common/utils/digits';
 import { salesController } from './sales.controller';
 import {
+  collectSalePaymentSchema,
   createSaleSchema,
   saleReturnSchema,
   salesQuerySchema,
@@ -25,6 +26,13 @@ router.post(
   requirePermission('sales.create'),
   validateBody(createSaleSchema),
   salesController.create
+);
+router.post(
+  '/:id/payments',
+  requirePermission('sales.create'),
+  validateParams(uuidParamSchema),
+  validateBody(collectSalePaymentSchema),
+  salesController.collectPayment
 );
 router.post(
   '/:id/return',

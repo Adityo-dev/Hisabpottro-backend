@@ -47,12 +47,18 @@ import {
   updateCategorySchema,
   updateProductSchema,
 } from '../modules/products/products.schema';
-import { createPurchaseSchema } from '../modules/purchases/purchases.schema';
+import {
+  createPurchaseSchema,
+  payPurchaseDueSchema,
+  purchaseReturnSchema,
+  purchasesQuerySchema,
+} from '../modules/purchases/purchases.schema';
 import {
   dashboardQuerySchema,
   profitLossQuerySchema,
 } from '../modules/reports/reports.schema';
 import {
+  collectSalePaymentSchema,
   createSaleSchema,
   saleReturnSchema,
   salesQuerySchema,
@@ -669,6 +675,16 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           responses: okResponses(),
         },
       },
+      '/api/v1/sales/{id}/payments': {
+        post: {
+          tags: ['Sales'],
+          summary: 'বিক্রয় চালানের বকেয়া টাকা আদায়',
+          security: authSecurity,
+          parameters: [uuidIdParam],
+          requestBody: jsonBody(collectSalePaymentSchema),
+          responses: okResponses(true),
+        },
+      },
       '/api/v1/sales/{id}/return': {
         post: {
           tags: ['Sales'],
@@ -684,7 +700,7 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           tags: ['Purchases'],
           summary: 'ক্রয় চালানের তালিকা',
           security: authSecurity,
-          parameters: queryParamsFromZod(paginationQuerySchema),
+          parameters: queryParamsFromZod(purchasesQuerySchema),
           responses: okResponses(),
         },
         post: {
@@ -701,6 +717,26 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           summary: 'একটি ক্রয় চালানের বিস্তারিত',
           security: authSecurity,
           parameters: [uuidIdParam],
+          responses: okResponses(),
+        },
+      },
+      '/api/v1/purchases/{id}/payments': {
+        post: {
+          tags: ['Purchases'],
+          summary: 'ক্রয় চালানের বকেয়া দেনা পরিশোধ',
+          security: authSecurity,
+          parameters: [uuidIdParam],
+          requestBody: jsonBody(payPurchaseDueSchema),
+          responses: okResponses(true),
+        },
+      },
+      '/api/v1/purchases/{id}/return': {
+        post: {
+          tags: ['Purchases'],
+          summary: 'ক্রয়কৃত পণ্য আংশিক বা সম্পূর্ণ রিটার্ন',
+          security: authSecurity,
+          parameters: [uuidIdParam],
+          requestBody: jsonBody(purchaseReturnSchema),
           responses: okResponses(),
         },
       },

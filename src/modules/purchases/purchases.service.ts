@@ -2,33 +2,50 @@ import { AppError } from '../../common/errors/AppError';
 import { recordAuditLog } from '../../common/utils/audit';
 import {
   calculateWeightedAverageCostPaisa,
+  canFulfillStock,
   convertToBaseUnitQuantity,
 } from '../../common/utils/calculations/inventory.calculation';
 import { derivePaymentStatus } from '../../common/utils/calculations/payment.calculation';
 import {
   calculateInvoiceTotals,
   calculateLineItemNetPaisa,
+  calculateReturnLineRefundPaisa,
 } from '../../common/utils/calculations/sales.calculation';
+import { normalizeDigitsToEnglish } from '../../common/utils/digits';
+import {
+  allocateInvoicePayments,
+  buildInvoiceFilterWhere,
+  computeReturnedDisplayByItemId,
+  parseOptionalExpiryDate,
+} from '../../common/utils/invoice.utils';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { prisma } from '../../config/prisma';
-import type { CreatePurchaseInput } from './purchases.schema';
+import type {
+  CreatePurchaseInput,
+  PayPurchaseDueInput,
+  PurchaseReturnInput,
+  PurchasesQueryInput,
+} from './purchases.schema';
 
 export const purchasesService = {
-  async listPurchases(
-    shopId: string,
-    page: number,
-    limit: number,
-    search?: string
-  ) {
+  async listPurchases(shopId: string, query: PurchasesQueryInput) {
+    const search = query.search?.trim();
+    const normalizedSearch = search ? normalizeDigitsToEnglish(search) : undefined;
+
     const where = {
       shopId,
       deletedAt: null,
+      ...buildInvoiceFilterWhere({
+        filter: query.filter,
+        paymentStatus: query.paymentStatus,
+        status: query.status,
+      }),
       ...(search
         ? {
             OR: [
               {
                 invoiceNo: {
-                  contains: search,
+                  contains: normalizedSearch ?? search,
                   mode: 'insensitive' as const,
                 },
               },
@@ -40,47 +57,112 @@ export const purchasesService = {
                   },
                 },
               },
+              {
+                supplier: {
+                  name: { contains: search, mode: 'insensitive' as const },
+                },
+              },
+              {
+                supplier: {
+                  phone: { contains: normalizedSearch ?? search },
+                },
+              },
             ],
           }
         : {}),
     };
 
-    const [total, items] = await Promise.all([
+    const [total, rawItems] = await Promise.all([
       prisma.purchase.count({ where }),
       prisma.purchase.findMany({
         where,
         orderBy: { purchasedAt: 'desc' },
-        skip: (page - 1) * limit,
-        take: limit,
+        skip: (query.page - 1) * query.limit,
+        take: query.limit,
         include: {
-          supplier: { select: { id: true, name: true, companyName: true } },
+          supplier: {
+            select: { id: true, name: true, companyName: true, phone: true },
+          },
           _count: { select: { items: true } },
         },
       }),
     ]);
 
-    return { items, meta: buildPaginationMeta(page, limit, total) };
+    const items = rawItems.map((p) => ({
+      ...p,
+      payablePaisa: Math.max(0, p.grandTotalPaisa - p.paidPaisa),
+      itemCount: p._count.items,
+    }));
+
+    return { items, meta: buildPaginationMeta(query.page, query.limit, total) };
   },
 
   async getPurchaseById(shopId: string, purchaseId: string) {
     const purchase = await prisma.purchase.findFirst({
       where: { id: purchaseId, shopId, deletedAt: null },
       include: {
-        supplier: { select: { id: true, name: true, companyName: true } },
-        items: { where: { deletedAt: null } },
+        supplier: {
+          select: { id: true, name: true, companyName: true, phone: true },
+        },
+        items: { where: { deletedAt: null }, orderBy: { createdAt: 'asc' } },
       },
     });
     if (!purchase) {
       throw AppError.notFound('ক্রয় চালান পাওয়া যায়নি');
     }
+
+    const productIds = Array.from(new Set(purchase.items.map((i) => i.productId)));
+
+    const [payments, returnMovements, stockRows] = await Promise.all([
+      prisma.payment.findMany({
+        where: {
+          shopId,
+          referenceType: { in: ['purchase', 'purchase_return'] },
+          referenceId: purchaseId,
+          deletedAt: null,
+        },
+        orderBy: { paidAt: 'desc' },
+      }),
+      prisma.stockMovement.findMany({
+        where: {
+          shopId,
+          referenceType: 'purchase_return',
+          referenceId: purchaseId,
+          deletedAt: null,
+        },
+        select: { productId: true, variantId: true, quantityDelta: true },
+      }),
+      productIds.length > 0
+        ? prisma.stockMovement.groupBy({
+            by: ['productId'],
+            where: { shopId, productId: { in: productIds }, deletedAt: null },
+            _sum: { quantityDelta: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const returnedByItem = computeReturnedDisplayByItemId(
+      purchase.items,
+      returnMovements
+    );
+    const stockMap = new Map<string, number>();
+    for (const row of stockRows) {
+      stockMap.set(row.productId, Number(row._sum.quantityDelta ?? 0));
+    }
+
     return {
       ...purchase,
+      payablePaisa: Math.max(0, purchase.grandTotalPaisa - purchase.paidPaisa),
+      itemCount: purchase.items.length,
       items: purchase.items.map((item) => ({
         ...item,
         baseQuantity: Number(item.baseQuantity),
         displayQuantity: Number(item.displayQuantity),
         conversionFactor: Number(item.conversionFactor),
+        returnedDisplayQuantity: returnedByItem.get(item.id) ?? 0,
+        currentProductStock: stockMap.get(item.productId) ?? 0,
       })),
+      payments,
     };
   },
 
@@ -149,10 +231,14 @@ export const purchasesService = {
           baseCostPerUnit,
           discountPaisa: line.lineDiscountPaisa,
           netTotalPaisa,
-          batchNumber: line.batchNumber ?? null,
-          expiryDate: line.expiryDate ? new Date(line.expiryDate) : null,
+          batchNumber: line.batchNumber?.trim() || null,
+          expiryDate: parseOptionalExpiryDate(line.expiryDate),
         };
       });
+
+      const discountMode = input.orderDiscountMode ?? 'fixed';
+      const discountValue =
+        input.orderDiscountValue ?? input.orderDiscountPaisa ?? 0;
 
       const totals = calculateInvoiceTotals({
         lines: preparedLines.map((l) => ({
@@ -160,12 +246,23 @@ export const purchasesService = {
           unitPricePaisa: l.unitCostPaisa,
           lineDiscountPaisa: l.discountPaisa,
         })),
-        orderDiscountMode: 'fixed',
-        orderDiscountValue: input.orderDiscountPaisa,
+        orderDiscountMode: discountMode,
+        orderDiscountValue: discountValue,
+        taxRatePercent: input.taxRatePercent,
       });
 
-      const cappedPaid = Math.min(input.paidPaisa, totals.grandTotalPaisa);
-      const paymentStatus = derivePaymentStatus(totals.grandTotalPaisa, cappedPaid);
+      const { totalPaidPaisa: cappedPaid, allocatedPayments } =
+        allocateInvoicePayments({
+          payments: input.payments,
+          fallbackPaidPaisa: input.paidPaisa,
+          fallbackMethod: input.method,
+          grandTotalPaisa: totals.grandTotalPaisa,
+        });
+
+      const paymentStatus = derivePaymentStatus(
+        totals.grandTotalPaisa,
+        cappedPaid
+      );
       const count = await tx.purchase.count({ where: { shopId } });
       const invoiceNo = `PUR-${String(count + 1).padStart(4, '0')}`;
       const now = new Date();
@@ -177,12 +274,12 @@ export const purchasesService = {
           supplierId: supplier.id,
           subtotalPaisa: totals.subtotalPaisa,
           discountPaisa: totals.orderDiscountPaisa,
-          taxPaisa: 0,
+          taxPaisa: totals.taxPaisa,
           grandTotalPaisa: totals.grandTotalPaisa,
           paidPaisa: cappedPaid,
           paymentStatus,
           status: 'completed',
-          note: input.note ?? null,
+          note: input.note?.trim() || null,
           purchasedBy: actorUserId,
           purchasedAt: now,
         },
@@ -255,7 +352,7 @@ export const purchasesService = {
         },
       });
 
-      if (cappedPaid > 0) {
+      for (const alloc of allocatedPayments) {
         const payment = await tx.payment.create({
           data: {
             shopId,
@@ -264,8 +361,8 @@ export const purchasesService = {
             referenceType: 'purchase',
             referenceId: purchase.id,
             direction: 'out',
-            method: input.method,
-            amountPaisa: cappedPaid,
+            method: alloc.method,
+            amountPaisa: alloc.amountPaisa,
             note: `ক্রয় বাবদ পরিশোধ (${invoiceNo})`,
             paidAt: now,
             recordedBy: actorUserId,
@@ -278,7 +375,7 @@ export const purchasesService = {
             partyType: 'supplier',
             partyId: supplier.id,
             entryType: 'PURCHASE_PAYMENT',
-            debitPaisa: cappedPaid,
+            debitPaisa: alloc.amountPaisa,
             creditPaisa: 0,
             referenceType: 'payment',
             referenceId: payment.id,
@@ -291,8 +388,8 @@ export const purchasesService = {
           data: {
             shopId,
             entryType: 'CASH_OUT',
-            paymentMethod: input.method,
-            amountPaisa: cappedPaid,
+            paymentMethod: alloc.method,
+            amountPaisa: alloc.amountPaisa,
             categoryLabel: 'পণ্য ক্রয়',
             referenceType: 'purchase',
             referenceId: purchase.id,
@@ -314,6 +411,329 @@ export const purchasesService = {
       });
 
       return purchase;
+    });
+  },
+
+  async payPurchaseDue(
+    shopId: string,
+    actorUserId: string,
+    purchaseId: string,
+    input: PayPurchaseDueInput,
+    ipAddress?: string
+  ) {
+    return prisma.$transaction(async (tx) => {
+      const purchase = await tx.purchase.findFirst({
+        where: { id: purchaseId, shopId, deletedAt: null },
+        include: {
+          supplier: { select: { id: true, name: true, companyName: true } },
+        },
+      });
+      if (!purchase) {
+        throw AppError.notFound('ক্রয় চালান পাওয়া যায়নি');
+      }
+      if (purchase.status === 'void') {
+        throw AppError.conflict('বাতিল চালানে দেনা পরিশোধ করা যাবে না');
+      }
+
+      const remainingPayable = Math.max(
+        0,
+        purchase.grandTotalPaisa - purchase.paidPaisa
+      );
+      if (remainingPayable <= 0) {
+        throw AppError.badRequest('এই চালানে কোনো বকেয়া দেনা নেই');
+      }
+      if (input.amountPaisa > remainingPayable) {
+        throw AppError.badRequest('বকেয়ার চেয়ে বেশি টাকা পরিশোধ করা যাবে না');
+      }
+
+      const nextPaid = purchase.paidPaisa + input.amountPaisa;
+      const nextPaymentStatus = derivePaymentStatus(
+        purchase.grandTotalPaisa,
+        nextPaid
+      );
+      const now = new Date();
+      const noteText =
+        input.note?.trim() || `${purchase.invoiceNo} দেনা পরিশোধ`;
+
+      const updatedPurchase = await tx.purchase.update({
+        where: { id: purchase.id },
+        data: {
+          paidPaisa: nextPaid,
+          paymentStatus: nextPaymentStatus,
+        },
+      });
+
+      const payment = await tx.payment.create({
+        data: {
+          shopId,
+          partyType: 'supplier',
+          partyId: purchase.supplierId,
+          referenceType: 'purchase',
+          referenceId: purchase.id,
+          direction: 'out',
+          method: input.method,
+          amountPaisa: input.amountPaisa,
+          note: noteText,
+          paidAt: now,
+          recordedBy: actorUserId,
+        },
+      });
+
+      await tx.ledgerEntry.create({
+        data: {
+          shopId,
+          partyType: 'supplier',
+          partyId: purchase.supplierId,
+          entryType: 'SUPPLIER_PAYMENT',
+          debitPaisa: input.amountPaisa,
+          creditPaisa: 0,
+          referenceType: 'payment',
+          referenceId: payment.id,
+          note: noteText,
+          entryDate: now,
+        },
+      });
+
+      await tx.cashbookEntry.create({
+        data: {
+          shopId,
+          entryType: 'CASH_OUT',
+          paymentMethod: input.method,
+          amountPaisa: input.amountPaisa,
+          categoryLabel: 'সাপ্লায়ার পরিশোধ',
+          referenceType: 'purchase',
+          referenceId: purchase.id,
+          note: `${purchase.invoiceNo} · ${purchase.supplier.companyName}`,
+          entryAt: now,
+          recordedBy: actorUserId,
+        },
+      });
+
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'PURCHASE_DUE_PAID',
+        entityType: 'payment',
+        entityId: payment.id,
+        metadata: {
+          purchaseId: purchase.id,
+          invoiceNo: purchase.invoiceNo,
+          amountPaisa: input.amountPaisa,
+        },
+        ipAddress,
+      });
+
+      return { purchase: updatedPurchase, payment };
+    });
+  },
+
+  async returnPurchase(
+    shopId: string,
+    actorUserId: string,
+    purchaseId: string,
+    input: PurchaseReturnInput,
+    ipAddress?: string
+  ) {
+    return prisma.$transaction(async (tx) => {
+      const purchase = await tx.purchase.findFirst({
+        where: { id: purchaseId, shopId, deletedAt: null },
+        include: {
+          supplier: { select: { id: true, name: true, companyName: true } },
+          items: { where: { deletedAt: null }, orderBy: { createdAt: 'asc' } },
+        },
+      });
+      if (!purchase) {
+        throw AppError.notFound('ক্রয় চালান পাওয়া যায়নি');
+      }
+      if (purchase.status === 'void' || purchase.status === 'returned') {
+        throw AppError.conflict('এই চালান ইতোমধ্যেই সম্পূর্ণ রিটার্ন বা বাতিল করা হয়েছে');
+      }
+
+      const productIds = Array.from(
+        new Set(purchase.items.map((item) => item.productId))
+      );
+
+      const [settings, priorReturnMovements, stockRows] = await Promise.all([
+        tx.shopSettings.findUnique({ where: { shopId } }),
+        tx.stockMovement.findMany({
+          where: {
+            shopId,
+            referenceType: 'purchase_return',
+            referenceId: purchase.id,
+            deletedAt: null,
+          },
+          select: { productId: true, variantId: true, quantityDelta: true },
+        }),
+        productIds.length > 0
+          ? tx.stockMovement.groupBy({
+              by: ['productId'],
+              where: { shopId, productId: { in: productIds }, deletedAt: null },
+              _sum: { quantityDelta: true },
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const allowNegative = settings?.allowNegativeStock ?? false;
+      const alreadyReturnedMap = computeReturnedDisplayByItemId(
+        purchase.items,
+        priorReturnMovements
+      );
+      const stockMap = new Map<string, number>();
+      for (const row of stockRows) {
+        stockMap.set(row.productId, Number(row._sum.quantityDelta ?? 0));
+      }
+
+      let totalCreditPaisa = 0;
+      const now = new Date();
+      const noteText =
+        input.note?.trim() || `ক্রয় রিটার্ন (${purchase.invoiceNo})`;
+      const newReturnByItem = new Map<string, number>();
+
+      for (const reqLine of input.lines) {
+        const purchaseItem = purchase.items.find(
+          (i) => i.id === reqLine.purchaseItemId
+        );
+        if (!purchaseItem) {
+          throw AppError.badRequest('রিটার্ন আইটেমটি এই ক্রয় চালানে নেই');
+        }
+        const origQty = Number(purchaseItem.displayQuantity);
+        const alreadyReturned = alreadyReturnedMap.get(purchaseItem.id) ?? 0;
+        const pendingAdd = newReturnByItem.get(purchaseItem.id) ?? 0;
+        const remainingReturnable = Math.max(
+          0,
+          origQty - alreadyReturned - pendingAdd
+        );
+        if (reqLine.returnQuantity > remainingReturnable) {
+          throw AppError.badRequest(
+            `${purchaseItem.productName}-এর সর্বোচ্চ ${remainingReturnable} ${purchaseItem.unitName} ফেরত দেওয়া যাবে`
+          );
+        }
+
+        const factor = Math.max(1, Number(purchaseItem.conversionFactor));
+        const baseQty = convertToBaseUnitQuantity(reqLine.returnQuantity, factor);
+        const available = stockMap.get(purchaseItem.productId) ?? 0;
+        const stockCheck = canFulfillStock({
+          currentQty: available,
+          requestedBaseQty: baseQty,
+          allowNegativeStock: allowNegative,
+        });
+        if (!stockCheck.allowed) {
+          throw new AppError(
+            409,
+            'INSUFFICIENT_STOCK',
+            `${purchaseItem.productName}-এর স্টকে পর্যাপ্ত পরিমাণ নেই`
+          );
+        }
+        stockMap.set(purchaseItem.productId, stockCheck.remainingQty);
+        newReturnByItem.set(
+          purchaseItem.id,
+          pendingAdd + reqLine.returnQuantity
+        );
+
+        const lineCredit = calculateReturnLineRefundPaisa({
+          originalLineNetPaisa: purchaseItem.netTotalPaisa,
+          originalSubtotalPaisa: purchase.subtotalPaisa,
+          originalGrandTotalPaisa: purchase.grandTotalPaisa,
+          originalQty: origQty,
+          returnQty: reqLine.returnQuantity,
+        });
+        totalCreditPaisa += lineCredit;
+
+        await tx.stockMovement.create({
+          data: {
+            shopId,
+            productId: purchaseItem.productId,
+            variantId: purchaseItem.variantId,
+            movementType: 'RETURN_OUT',
+            quantityDelta: -baseQty,
+            unitCostPaisa: Math.round(purchaseItem.unitCostPaisa / factor),
+            referenceType: 'purchase_return',
+            referenceId: purchase.id,
+            note: noteText,
+            createdBy: actorUserId,
+            createdAt: now,
+          },
+        });
+      }
+
+      const isFullReturn = purchase.items.every((item) => {
+        const origQty = Number(item.displayQuantity);
+        const returned =
+          (alreadyReturnedMap.get(item.id) ?? 0) +
+          (newReturnByItem.get(item.id) ?? 0);
+        return returned >= origQty - 1e-6;
+      });
+
+      const updatedPurchase = await tx.purchase.update({
+        where: { id: purchase.id },
+        data: { status: isFullReturn ? 'returned' : 'partial_return' },
+      });
+
+      const cappedCashReceived = Math.min(
+        input.refundReceivedPaisa,
+        totalCreditPaisa
+      );
+
+      if (totalCreditPaisa > 0) {
+        await tx.ledgerEntry.create({
+          data: {
+            shopId,
+            partyType: 'supplier',
+            partyId: purchase.supplierId,
+            entryType: 'PURCHASE_RETURN_DEBIT',
+            debitPaisa: totalCreditPaisa,
+            creditPaisa: cappedCashReceived,
+            referenceType: 'purchase_return',
+            referenceId: purchase.id,
+            note: noteText,
+            entryDate: now,
+          },
+        });
+      }
+
+      if (cappedCashReceived > 0) {
+        await tx.payment.create({
+          data: {
+            shopId,
+            partyType: 'supplier',
+            partyId: purchase.supplierId,
+            referenceType: 'purchase_return',
+            referenceId: purchase.id,
+            direction: 'in',
+            method: input.method,
+            amountPaisa: cappedCashReceived,
+            note: `ক্রয় রিটার্ন নগদ প্রাপ্তি (${purchase.invoiceNo})`,
+            paidAt: now,
+            recordedBy: actorUserId,
+          },
+        });
+        await tx.cashbookEntry.create({
+          data: {
+            shopId,
+            entryType: 'CASH_IN',
+            paymentMethod: input.method,
+            amountPaisa: cappedCashReceived,
+            categoryLabel: 'ক্রয় রিটার্ন প্রাপ্তি',
+            referenceType: 'purchase_return',
+            referenceId: purchase.id,
+            note: `${purchase.invoiceNo} · ${noteText}`,
+            entryAt: now,
+            recordedBy: actorUserId,
+          },
+        });
+      }
+
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'PURCHASE_RETURNED',
+        entityType: 'purchase',
+        entityId: purchase.id,
+        metadata: { totalCreditPaisa, cappedCashReceived },
+        ipAddress,
+      });
+
+      return { ...updatedPurchase, totalReturnValuePaisa: totalCreditPaisa };
     });
   },
 };

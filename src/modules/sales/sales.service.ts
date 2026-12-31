@@ -10,9 +10,16 @@ import {
   calculateLineItemNetPaisa,
   calculateReturnLineRefundPaisa,
 } from '../../common/utils/calculations/sales.calculation';
+import { normalizeDigitsToEnglish } from '../../common/utils/digits';
+import {
+  allocateInvoicePayments,
+  buildInvoiceFilterWhere,
+  computeReturnedDisplayByItemId,
+} from '../../common/utils/invoice.utils';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { prisma } from '../../config/prisma';
 import type {
+  CollectSalePaymentInput,
   CreateSaleInput,
   SaleReturnInput,
   SalesQueryInput,
@@ -20,23 +27,34 @@ import type {
 
 export const salesService = {
   async listSales(shopId: string, query: SalesQueryInput) {
+    const search = query.search?.trim();
+    const normalizedSearch = search ? normalizeDigitsToEnglish(search) : undefined;
+
     const where = {
       shopId,
       deletedAt: null,
-      ...(query.paymentStatus ? { paymentStatus: query.paymentStatus } : {}),
-      ...(query.status ? { status: query.status } : {}),
-      ...(query.search
+      ...buildInvoiceFilterWhere({
+        filter: query.filter,
+        paymentStatus: query.paymentStatus,
+        status: query.status,
+      }),
+      ...(search
         ? {
             OR: [
               {
                 invoiceNo: {
-                  contains: query.search,
+                  contains: normalizedSearch ?? search,
                   mode: 'insensitive' as const,
                 },
               },
               {
                 customer: {
-                  name: { contains: query.search, mode: 'insensitive' as const },
+                  name: { contains: search, mode: 'insensitive' as const },
+                },
+              },
+              {
+                customer: {
+                  phone: { contains: normalizedSearch ?? search },
                 },
               },
             ],
@@ -44,7 +62,7 @@ export const salesService = {
         : {}),
     };
 
-    const [total, items] = await Promise.all([
+    const [total, rawItems] = await Promise.all([
       prisma.sale.count({ where }),
       prisma.sale.findMany({
         where,
@@ -58,6 +76,12 @@ export const salesService = {
       }),
     ]);
 
+    const items = rawItems.map((sale) => ({
+      ...sale,
+      duePaisa: Math.max(0, sale.grandTotalPaisa - sale.paidPaisa),
+      itemCount: sale._count.items,
+    }));
+
     return { items, meta: buildPaginationMeta(query.page, query.limit, total) };
   },
 
@@ -65,26 +89,51 @@ export const salesService = {
     const sale = await prisma.sale.findFirst({
       where: { id: saleId, shopId, deletedAt: null },
       include: {
+        shop: { select: { id: true, name: true, phone: true, address: true } },
         customer: { select: { id: true, name: true, phone: true } },
-        items: { where: { deletedAt: null } },
+        items: { where: { deletedAt: null }, orderBy: { createdAt: 'asc' } },
       },
     });
     if (!sale) {
       throw AppError.notFound('বিক্রয় চালান পাওয়া যায়নি');
     }
 
-    const payments = await prisma.payment.findMany({
-      where: { shopId, referenceType: 'sale', referenceId: saleId, deletedAt: null },
-      orderBy: { paidAt: 'asc' },
-    });
+    const [payments, returnMovements] = await Promise.all([
+      prisma.payment.findMany({
+        where: {
+          shopId,
+          referenceType: { in: ['sale', 'sale_return'] },
+          referenceId: saleId,
+          deletedAt: null,
+        },
+        orderBy: { paidAt: 'desc' },
+      }),
+      prisma.stockMovement.findMany({
+        where: {
+          shopId,
+          referenceType: 'sale_return',
+          referenceId: saleId,
+          deletedAt: null,
+        },
+        select: { productId: true, variantId: true, quantityDelta: true },
+      }),
+    ]);
+
+    const returnedByItem = computeReturnedDisplayByItemId(
+      sale.items,
+      returnMovements
+    );
 
     return {
       ...sale,
+      duePaisa: Math.max(0, sale.grandTotalPaisa - sale.paidPaisa),
+      itemCount: sale.items.length,
       items: sale.items.map((item) => ({
         ...item,
         baseQuantity: Number(item.baseQuantity),
         displayQuantity: Number(item.displayQuantity),
         conversionFactor: Number(item.conversionFactor),
+        returnedDisplayQuantity: returnedByItem.get(item.id) ?? 0,
       })),
       payments,
     };
@@ -99,7 +148,7 @@ export const salesService = {
     return prisma.$transaction(async (tx) => {
       const settings = await tx.shopSettings.findUnique({ where: { shopId } });
       const allowNegativeStock = settings?.allowNegativeStock ?? false;
-      const roundToTaka = settings?.roundToTaka ?? false;
+      const roundToTaka = input.roundToTaka ?? settings?.roundToTaka ?? false;
       const effectiveTaxPercent =
         input.taxRatePercent ?? Number(settings?.defaultTaxPercent ?? 0);
 
@@ -229,7 +278,14 @@ export const salesService = {
         roundToTaka,
       });
 
-      const cappedPaid = Math.min(input.paidPaisa, totals.grandTotalPaisa);
+      const { totalPaidPaisa: cappedPaid, allocatedPayments } =
+        allocateInvoicePayments({
+          payments: input.payments,
+          fallbackPaidPaisa: input.paidPaisa,
+          fallbackMethod: input.method,
+          grandTotalPaisa: totals.grandTotalPaisa,
+        });
+
       if (cappedPaid < totals.grandTotalPaisa && !input.customerId) {
         throw AppError.badRequest('বাকি রাখতে চাইলে কাস্টমার নির্বাচন করা আবশ্যক');
       }
@@ -252,7 +308,7 @@ export const salesService = {
           paidPaisa: cappedPaid,
           paymentStatus,
           status: 'completed',
-          note: input.note ?? null,
+          note: input.note?.trim() || null,
           soldBy: actorUserId,
           soldAt: now,
         },
@@ -299,7 +355,7 @@ export const salesService = {
         });
       }
 
-      if (cappedPaid > 0) {
+      for (const alloc of allocatedPayments) {
         const payment = await tx.payment.create({
           data: {
             shopId,
@@ -308,8 +364,8 @@ export const salesService = {
             referenceType: 'sale',
             referenceId: sale.id,
             direction: 'in',
-            method: input.method,
-            amountPaisa: cappedPaid,
+            method: alloc.method,
+            amountPaisa: alloc.amountPaisa,
             note: `বিক্রি ${invoiceNo} আদায়`,
             paidAt: now,
             recordedBy: actorUserId,
@@ -324,7 +380,7 @@ export const salesService = {
               partyId: input.customerId,
               entryType: 'SALE_PAYMENT',
               debitPaisa: 0,
-              creditPaisa: cappedPaid,
+              creditPaisa: alloc.amountPaisa,
               referenceType: 'payment',
               referenceId: payment.id,
               note: `পেমেন্ট আদায় (${invoiceNo})`,
@@ -337,8 +393,8 @@ export const salesService = {
           data: {
             shopId,
             entryType: 'CASH_IN',
-            paymentMethod: input.method,
-            amountPaisa: cappedPaid,
+            paymentMethod: alloc.method,
+            amountPaisa: alloc.amountPaisa,
             categoryLabel: 'পণ্য বিক্রি',
             referenceType: 'sale',
             referenceId: sale.id,
@@ -363,6 +419,116 @@ export const salesService = {
     });
   },
 
+  async collectSalePayment(
+    shopId: string,
+    actorUserId: string,
+    saleId: string,
+    input: CollectSalePaymentInput,
+    ipAddress?: string
+  ) {
+    return prisma.$transaction(async (tx) => {
+      const sale = await tx.sale.findFirst({
+        where: { id: saleId, shopId, deletedAt: null },
+        include: { customer: { select: { id: true, name: true } } },
+      });
+      if (!sale) {
+        throw AppError.notFound('বিক্রয় চালান পাওয়া যায়নি');
+      }
+      if (sale.status === 'void') {
+        throw AppError.conflict('বাতিল চালানে পেমেন্ট আদায় করা যাবে না');
+      }
+
+      const remainingDue = Math.max(0, sale.grandTotalPaisa - sale.paidPaisa);
+      if (remainingDue <= 0) {
+        throw AppError.badRequest('এই চালানে কোনো বকেয়া নেই');
+      }
+      if (input.amountPaisa > remainingDue) {
+        throw AppError.badRequest('বকেয়ার চেয়ে বেশি টাকা আদায় করা যাবে না');
+      }
+
+      const nextPaid = sale.paidPaisa + input.amountPaisa;
+      const nextPaymentStatus = derivePaymentStatus(
+        sale.grandTotalPaisa,
+        nextPaid
+      );
+      const now = new Date();
+      const noteText =
+        input.note?.trim() || `${sale.invoiceNo} বকেয়া পরিশোধ`;
+
+      const updatedSale = await tx.sale.update({
+        where: { id: sale.id },
+        data: {
+          paidPaisa: nextPaid,
+          paymentStatus: nextPaymentStatus,
+        },
+      });
+
+      const payment = await tx.payment.create({
+        data: {
+          shopId,
+          partyType: sale.customerId ? 'customer' : null,
+          partyId: sale.customerId,
+          referenceType: 'sale',
+          referenceId: sale.id,
+          direction: 'in',
+          method: input.method,
+          amountPaisa: input.amountPaisa,
+          note: noteText,
+          paidAt: now,
+          recordedBy: actorUserId,
+        },
+      });
+
+      if (sale.customerId) {
+        await tx.ledgerEntry.create({
+          data: {
+            shopId,
+            partyType: 'customer',
+            partyId: sale.customerId,
+            entryType: 'DUE_COLLECTION',
+            debitPaisa: 0,
+            creditPaisa: input.amountPaisa,
+            referenceType: 'payment',
+            referenceId: payment.id,
+            note: noteText,
+            entryDate: now,
+          },
+        });
+      }
+
+      await tx.cashbookEntry.create({
+        data: {
+          shopId,
+          entryType: 'CASH_IN',
+          paymentMethod: input.method,
+          amountPaisa: input.amountPaisa,
+          categoryLabel: 'বাকি আদায়',
+          referenceType: 'sale',
+          referenceId: sale.id,
+          note: `${sale.invoiceNo} · ${sale.customer?.name ?? 'নগদ কাস্টমার'}`,
+          entryAt: now,
+          recordedBy: actorUserId,
+        },
+      });
+
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'SALE_DUE_COLLECTED',
+        entityType: 'payment',
+        entityId: payment.id,
+        metadata: {
+          saleId: sale.id,
+          invoiceNo: sale.invoiceNo,
+          amountPaisa: input.amountPaisa,
+        },
+        ipAddress,
+      });
+
+      return { sale: updatedSale, payment };
+    });
+  },
+
   async returnSale(
     shopId: string,
     actorUserId: string,
@@ -373,7 +539,9 @@ export const salesService = {
     return prisma.$transaction(async (tx) => {
       const sale = await tx.sale.findFirst({
         where: { id: saleId, shopId, deletedAt: null },
-        include: { items: { where: { deletedAt: null } } },
+        include: {
+          items: { where: { deletedAt: null }, orderBy: { createdAt: 'asc' } },
+        },
       });
       if (!sale) {
         throw AppError.notFound('বিক্রয় চালান পাওয়া যায়নি');
@@ -382,9 +550,25 @@ export const salesService = {
         throw AppError.conflict('এই চালান ইতোমধ্যেই সম্পূর্ণ রিটার্ন বা বাতিল করা হয়েছে');
       }
 
+      const priorReturnMovements = await tx.stockMovement.findMany({
+        where: {
+          shopId,
+          referenceType: 'sale_return',
+          referenceId: sale.id,
+          deletedAt: null,
+        },
+        select: { productId: true, variantId: true, quantityDelta: true },
+      });
+      const alreadyReturnedMap = computeReturnedDisplayByItemId(
+        sale.items,
+        priorReturnMovements
+      );
+
       let totalCreditPaisa = 0;
-      let returnedLinesCount = 0;
       const now = new Date();
+      const noteText =
+        input.note?.trim() || `বিক্রি ফেরত (${sale.invoiceNo})`;
+      const newReturnByItem = new Map<string, number>();
 
       for (const reqLine of input.lines) {
         const saleItem = sale.items.find((i) => i.id === reqLine.saleItemId);
@@ -392,12 +576,21 @@ export const salesService = {
           throw AppError.badRequest('রিটার্ন আইটেমটি এই চালানে নেই');
         }
         const origQty = Number(saleItem.displayQuantity);
-        if (reqLine.returnQuantity > origQty) {
-          throw AppError.badRequest('বিক্রয় পরিমাণের চেয়ে বেশি ফেরত দেওয়া যাবে না');
+        const alreadyReturned = alreadyReturnedMap.get(saleItem.id) ?? 0;
+        const pendingAdd = newReturnByItem.get(saleItem.id) ?? 0;
+        const remainingReturnable = Math.max(
+          0,
+          origQty - alreadyReturned - pendingAdd
+        );
+        if (reqLine.returnQuantity > remainingReturnable) {
+          throw AppError.badRequest(
+            `${saleItem.productName}-এর সর্বোচ্চ ${remainingReturnable} ${saleItem.unitName} ফেরত দেওয়া যাবে`
+          );
         }
-        if (reqLine.returnQuantity === origQty) {
-          returnedLinesCount += 1;
-        }
+        newReturnByItem.set(
+          saleItem.id,
+          pendingAdd + reqLine.returnQuantity
+        );
 
         const baseReturnQty = convertToBaseUnitQuantity(
           reqLine.returnQuantity,
@@ -422,21 +615,27 @@ export const salesService = {
             unitCostPaisa: saleItem.costPricePaisa,
             referenceType: 'sale_return',
             referenceId: sale.id,
-            note: input.note ?? `বিক্রি ফেরত (${sale.invoiceNo})`,
+            note: noteText,
             createdBy: actorUserId,
             createdAt: now,
           },
         });
       }
 
-      const isFullReturn =
-        returnedLinesCount === sale.items.length &&
-        input.lines.length === sale.items.length;
+      const isFullReturn = sale.items.every((item) => {
+        const origQty = Number(item.displayQuantity);
+        const returned =
+          (alreadyReturnedMap.get(item.id) ?? 0) +
+          (newReturnByItem.get(item.id) ?? 0);
+        return returned >= origQty - 1e-6;
+      });
 
       const updatedSale = await tx.sale.update({
         where: { id: sale.id },
         data: { status: isFullReturn ? 'returned' : 'partial_return' },
       });
+
+      const cappedCashRefund = Math.min(input.refundPaisa, totalCreditPaisa);
 
       if (sale.customerId && totalCreditPaisa > 0) {
         await tx.ledgerEntry.create({
@@ -445,19 +644,18 @@ export const salesService = {
             partyType: 'customer',
             partyId: sale.customerId,
             entryType: 'SALE_RETURN_CREDIT',
-            debitPaisa: 0,
+            debitPaisa: cappedCashRefund,
             creditPaisa: totalCreditPaisa,
             referenceType: 'sale_return',
             referenceId: sale.id,
-            note: input.note ?? `বিক্রি রিটার্ন ক্রেডিট (${sale.invoiceNo})`,
+            note: noteText,
             entryDate: now,
           },
         });
       }
 
-      const cappedCashRefund = Math.min(input.refundPaisa, totalCreditPaisa);
       if (cappedCashRefund > 0) {
-        const payment = await tx.payment.create({
+        await tx.payment.create({
           data: {
             shopId,
             partyType: sale.customerId ? 'customer' : null,
@@ -479,9 +677,9 @@ export const salesService = {
             paymentMethod: input.method,
             amountPaisa: cappedCashRefund,
             categoryLabel: 'বিক্রি ফেরত',
-            referenceType: 'payment',
-            referenceId: payment.id,
-            note: sale.invoiceNo,
+            referenceType: 'sale_return',
+            referenceId: sale.id,
+            note: `${sale.invoiceNo} · ${noteText}`,
             entryAt: now,
             recordedBy: actorUserId,
           },
@@ -498,7 +696,7 @@ export const salesService = {
         ipAddress,
       });
 
-      return updatedSale;
+      return { ...updatedSale, totalReturnValuePaisa: totalCreditPaisa };
     });
   },
 };

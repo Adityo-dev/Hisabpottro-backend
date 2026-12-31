@@ -4,8 +4,28 @@ import { createApp } from './app';
 import { env } from './config/env';
 import { disconnectPrisma, prisma } from './config/prisma';
 
+async function connectWithRetry(
+  maxAttempts = 4,
+  delayMs = 2000
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await prisma.$connect();
+      return;
+    } catch (error) {
+      if (attempt === maxAttempts) {
+        throw error;
+      }
+      console.warn(
+        `[HisabPottro API] Waiting for DB connection (attempt ${attempt}/${maxAttempts})...`
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 async function bootstrap(): Promise<void> {
-  await prisma.$connect();
+  await connectWithRetry();
 
   const app = createApp();
   const server: Server = app.listen(env.PORT, () => {

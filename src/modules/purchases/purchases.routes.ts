@@ -8,14 +8,18 @@ import {
   validateQuery,
 } from '../../common/middleware/validate';
 import { uuidParamSchema } from '../../common/utils/digits';
-import { paginationQuerySchema } from '../../common/utils/pagination';
 import { purchasesController } from './purchases.controller';
-import { createPurchaseSchema } from './purchases.schema';
+import {
+  createPurchaseSchema,
+  payPurchaseDueSchema,
+  purchaseReturnSchema,
+  purchasesQuerySchema,
+} from './purchases.schema';
 
 const router = Router();
 router.use(authenticate);
 
-router.get('/', validateQuery(paginationQuerySchema), purchasesController.list);
+router.get('/', validateQuery(purchasesQuerySchema), purchasesController.list);
 router.get(
   '/:id',
   validateParams(uuidParamSchema),
@@ -26,6 +30,20 @@ router.post(
   requirePermission('purchases.manage'),
   validateBody(createPurchaseSchema),
   purchasesController.create
+);
+router.post(
+  '/:id/payments',
+  requirePermission('purchases.manage'),
+  validateParams(uuidParamSchema),
+  validateBody(payPurchaseDueSchema),
+  purchasesController.payDue
+);
+router.post(
+  '/:id/return',
+  requirePermission('purchases.manage'),
+  validateParams(uuidParamSchema),
+  validateBody(purchaseReturnSchema),
+  purchasesController.returnPurchase
 );
 
 export const purchasesRouter = router;
