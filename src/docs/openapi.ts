@@ -79,6 +79,11 @@ import {
   createUserSchema,
   updateUserSchema,
 } from '../modules/users/users.schema';
+import {
+  executeVoiceSchema,
+  interpretVoiceSchema,
+  speakVoiceSchema,
+} from '../modules/voice/voice.schema';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -865,6 +870,41 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           security: authSecurity,
           parameters: queryParamsFromZod(profitLossQuerySchema),
           responses: okResponses(),
+        },
+      },
+      '/api/v1/voice/capabilities': {
+        get: {
+          tags: ['Voice'],
+          summary: 'দোকানের ভয়েস অ্যাসিস্ট্যান্ট সক্ষমতা ও AI মোড স্ট্যাটাস',
+          security: authSecurity,
+          responses: okResponses(),
+        },
+      },
+      '/api/v1/voice/interpret': {
+        post: {
+          tags: ['Voice'],
+          summary: 'অডিও বা বাংলা/Banglish কমান্ড বিশ্লেষণ ও প্রিভিউ তৈরি',
+          security: authSecurity,
+          requestBody: jsonBody(interpretVoiceSchema),
+          responses: okResponses(),
+        },
+      },
+      '/api/v1/voice/speak': {
+        post: {
+          tags: ['Voice'],
+          summary: 'বাংলা বা ইংরেজি উত্তর প্রাকৃতিক মানবকণ্ঠে অডিও রূপান্তর (TTS)',
+          security: authSecurity,
+          requestBody: jsonBody(speakVoiceSchema),
+          responses: okResponses(),
+        },
+      },
+      '/api/v1/voice/execute': {
+        post: {
+          tags: ['Voice'],
+          summary: 'নিশ্চিতকৃত ভয়েস অ্যাকশন ডাটাবেজে সংরক্ষণ',
+          security: authSecurity,
+          requestBody: jsonBody(executeVoiceSchema),
+          responses: okResponses(true),
         },
       },
     },

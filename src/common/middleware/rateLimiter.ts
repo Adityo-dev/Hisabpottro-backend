@@ -33,3 +33,18 @@ export const authRateLimiter = rateLimit({
     },
   },
 });
+
+export const voiceRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 25,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  skip: () => isTest,
+  message: {
+    success: false,
+    error: {
+      code: 'TOO_MANY_REQUESTS',
+      message: 'অতিরিক্ত ভয়েস রিকোয়েস্ট — কিছুক্ষণ পর চেষ্টা করুন',
+    },
+  },
+});

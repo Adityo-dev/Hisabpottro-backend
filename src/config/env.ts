@@ -30,6 +30,8 @@ const envSchema = z
     CLOUDINARY_API_KEY: z.string().default(''),
     CLOUDINARY_API_SECRET: z.string().default(''),
     CLOUDINARY_BASE_FOLDER: z.string().default('hisabpottro'),
+    GEMINI_API_KEY: z.string().trim().default(''),
+    GEMINI_VOICE_MODEL: z.string().trim().default('gemini-3.5-flash-lite'),
   })
   .superRefine((val, ctx) => {
     if (val.JWT_ACCESS_SECRET === val.JWT_REFRESH_SECRET) {

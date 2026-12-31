@@ -17,9 +17,13 @@ import {
   calculateProfitMarginPercent,
 } from '../../common/utils/calculations/profit.calculation';
 import { roundToPaisa } from '../../common/utils/calculations/sales.calculation';
-import { getPresetDateRange } from '../../common/utils/dateRange.utils';
+import {
+  type ExtendedDatePreset,
+  getPresetDateRange,
+  resolveDateRange,
+} from '../../common/utils/dateRange.utils';
 import { prisma } from '../../config/prisma';
-import type { DashboardPreset, ProfitLossQueryInput } from './reports.schema';
+import type { ProfitLossQueryInput } from './reports.schema';
 
 const ALL_PAYMENT_METHODS: readonly PaymentMethod[] = [
   'cash',
@@ -188,8 +192,175 @@ function summarizePaymentMethods(
   return Array.from(map.values());
 }
 
+async function computePeriodFinancials(
+  shopId: string,
+  start: Date,
+  end: Date
+) {
+  const [sales, purchasesAgg, expenses, paymentsGrouped, returnCount] =
+    await Promise.all([
+      prisma.sale.findMany({
+        where: {
+          shopId,
+          deletedAt: null,
+          status: { in: ['completed', 'partial_return'] },
+          soldAt: { gte: start, lte: end },
+        },
+        select: {
+          grandTotalPaisa: true,
+          paidPaisa: true,
+          items: {
+            where: { deletedAt: null },
+            select: {
+              productId: true,
+              productName: true,
+              baseQuantity: true,
+              costPricePaisa: true,
+              netTotalPaisa: true,
+              product: { select: { baseUnit: true } },
+            },
+          },
+        },
+      }),
+      prisma.purchase.aggregate({
+        where: {
+          shopId,
+          deletedAt: null,
+          status: { in: ['completed', 'partial_return'] },
+          purchasedAt: { gte: start, lte: end },
+        },
+        _sum: { grandTotalPaisa: true, paidPaisa: true },
+        _count: { _all: true },
+      }),
+      prisma.expense.findMany({
+        where: {
+          shopId,
+          deletedAt: null,
+          spentAt: { gte: start, lte: end },
+        },
+        select: {
+          categoryId: true,
+          amountPaisa: true,
+          category: { select: { name: true } },
+        },
+      }),
+      prisma.payment.groupBy({
+        by: ['method', 'direction'],
+        where: {
+          shopId,
+          deletedAt: null,
+          paidAt: { gte: start, lte: end },
+        },
+        _sum: { amountPaisa: true },
+        _count: { _all: true },
+      }),
+      prisma.sale.count({
+        where: {
+          shopId,
+          deletedAt: null,
+          status: { in: ['returned', 'partial_return'] },
+          soldAt: { gte: start, lte: end },
+        },
+      }),
+    ]);
+
+  const {
+    totalSalesPaisa,
+    totalCollectedPaisa,
+    totalDuePaisa,
+    totalCogsPaisa,
+    productPerformanceMap,
+  } = aggregateSalesPerformance(sales);
+
+  const { totalExpensesPaisa, expenseByCategory } =
+    summarizeExpensesByCategory(expenses);
+
+  const grossProfitPaisa = calculateGrossProfitPaisa(
+    totalSalesPaisa,
+    totalCogsPaisa
+  );
+  const netProfitPaisa = calculateNetProfitPaisa(
+    grossProfitPaisa,
+    totalExpensesPaisa
+  );
+
+  const purchasesTotalPaisa = purchasesAgg._sum.grandTotalPaisa ?? 0;
+  const purchasesPaidPaisa = Math.min(
+    purchasesTotalPaisa,
+    purchasesAgg._sum.paidPaisa ?? 0
+  );
+  const purchasesDuePaisa = Math.max(0, purchasesTotalPaisa - purchasesPaidPaisa);
+
+  const topSellingProducts = Array.from(productPerformanceMap.values())
+    .map((item) => ({
+      productId: item.productId,
+      productName: item.productName,
+      baseUnit: item.baseUnit,
+      quantitySold: item.quantitySold,
+      revenuePaisa: item.revenuePaisa,
+      grossProfitPaisa: calculateGrossProfitPaisa(
+        item.revenuePaisa,
+        item.cogsPaisa
+      ),
+    }))
+    .sort((a, b) => b.revenuePaisa - a.revenuePaisa)
+    .slice(0, 15);
+
+  const paymentMethodBreakdown = summarizePaymentMethods(paymentsGrouped).map(
+    (pm) => ({
+      method: pm.method,
+      inPaisa: pm.inPaisa,
+      outPaisa: pm.outPaisa,
+      netPaisa: pm.netPaisa,
+    })
+  );
+
+  return {
+    range: {
+      startDate: start.toISOString(),
+      endDate: end.toISOString(),
+    },
+    salesCount: sales.length,
+    returnCount,
+    totalSalesPaisa,
+    totalCollectedPaisa,
+    totalDuePaisa,
+    totalPurchasesPaisa: purchasesTotalPaisa,
+    purchasesPaidPaisa,
+    purchasesDuePaisa,
+    purchasesCount: purchasesAgg._count._all,
+    totalCogsPaisa,
+    grossProfitPaisa,
+    totalExpensesPaisa,
+    expenseCount: expenses.length,
+    netProfitPaisa,
+    profitMarginPercent: calculateProfitMarginPercent(
+      netProfitPaisa,
+      totalSalesPaisa
+    ),
+    expenseByCategory: expenseByCategory.map((c) => ({
+      categoryId: c.categoryId,
+      categoryName: c.categoryName,
+      amountPaisa: c.amountPaisa,
+      count: c.count,
+    })),
+    topSellingProducts,
+    paymentMethodBreakdown,
+  };
+}
+
+export interface ProductRankingOptions {
+  readonly preset?: ExtendedDatePreset;
+  readonly startDate?: string | null;
+  readonly endDate?: string | null;
+  readonly order?: 'top' | 'bottom';
+  readonly sortBy?: 'quantity' | 'revenue' | 'profit';
+  readonly includeZeroSales?: boolean;
+  readonly limit?: number;
+}
+
 export const reportsService = {
-  async getDashboardSummary(shopId: string, preset: DashboardPreset) {
+  async getDashboardSummary(shopId: string, preset: ExtendedDatePreset) {
     const now = new Date();
     const { start, end } = getPresetDateRange(preset, now);
     const chartStart = startOfDay(subDays(now, 6));
@@ -592,7 +763,141 @@ export const reportsService = {
     };
   },
 
-  async getReportsOverview(shopId: string, preset: DashboardPreset) {
+  async getProductSalesRanking(
+    shopId: string,
+    options: ProductRankingOptions = {}
+  ) {
+    const order = options.order ?? 'top';
+    const sortBy = options.sortBy ?? 'quantity';
+    const includeZeroSales = options.includeZeroSales ?? order === 'bottom';
+    const limit = Math.min(Math.max(options.limit ?? 5, 1), 25);
+    const { start, end } = resolveDateRange({
+      preset: options.preset ?? 'all',
+      startDate: options.startDate,
+      endDate: options.endDate,
+    });
+
+    const [sales, activeProducts] = await Promise.all([
+      prisma.sale.findMany({
+        where: {
+          shopId,
+          deletedAt: null,
+          status: { in: ['completed', 'partial_return'] },
+          soldAt: { gte: start, lte: end },
+        },
+        select: {
+          grandTotalPaisa: true,
+          paidPaisa: true,
+          items: {
+            where: { deletedAt: null },
+            select: {
+              productId: true,
+              productName: true,
+              baseQuantity: true,
+              costPricePaisa: true,
+              netTotalPaisa: true,
+              product: { select: { baseUnit: true } },
+            },
+          },
+        },
+      }),
+      order === 'bottom'
+        ? prisma.product.findMany({
+            where: { shopId, deletedAt: null, status: 'active' },
+            select: { id: true, name: true, baseUnit: true },
+            orderBy: { name: 'asc' },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const { productPerformanceMap } = aggregateSalesPerformance(sales);
+    const soldRows = Array.from(productPerformanceMap.values()).map(
+      (item) => ({
+        productId: item.productId,
+        productName: item.productName,
+        baseUnit: item.baseUnit,
+        soldBaseQty: item.quantitySold,
+        revenuePaisa: item.revenuePaisa,
+        costPaisa: item.cogsPaisa,
+        profitPaisa: item.revenuePaisa - item.cogsPaisa,
+      })
+    );
+
+    const compareRows = (
+      a: (typeof soldRows)[number],
+      b: (typeof soldRows)[number]
+    ): number => {
+      const dir = order === 'bottom' ? 1 : -1;
+      if (sortBy === 'revenue') {
+        return (
+          dir * (a.revenuePaisa - b.revenuePaisa) ||
+          dir * (a.soldBaseQty - b.soldBaseQty)
+        );
+      }
+      if (sortBy === 'profit') {
+        return (
+          dir * (a.profitPaisa - b.profitPaisa) ||
+          dir * (a.revenuePaisa - b.revenuePaisa)
+        );
+      }
+      return (
+        dir * (a.soldBaseQty - b.soldBaseQty) ||
+        dir * (a.revenuePaisa - b.revenuePaisa)
+      );
+    };
+
+    const sortedSold = [...soldRows].sort(compareRows);
+    const unsoldProducts = activeProducts
+      .filter((p) => !productPerformanceMap.has(p.id))
+      .map((p) => ({
+        productId: p.id,
+        productName: p.name,
+        baseUnit: p.baseUnit,
+        soldBaseQty: 0,
+        revenuePaisa: 0,
+        costPaisa: 0,
+        profitPaisa: 0,
+      }));
+
+    const ranked =
+      order === 'bottom' && includeZeroSales
+        ? [...unsoldProducts, ...sortedSold]
+        : sortedSold;
+
+    return {
+      range: {
+        startDate: start.toISOString(),
+        endDate: end.toISOString(),
+      },
+      order,
+      sortBy,
+      totalActiveProducts: activeProducts.length,
+      soldProductCount: sortedSold.length,
+      unsoldProductCount: unsoldProducts.length,
+      unsoldSample: unsoldProducts.slice(0, limit),
+      lowestSoldNonZero:
+        order === 'bottom' ? sortedSold.slice(0, limit) : [],
+      items: ranked.slice(0, limit),
+    };
+  },
+
+  async getTopSellingProducts(
+    shopId: string,
+    preset: ExtendedDatePreset,
+    sortBy: 'quantity' | 'revenue' = 'quantity',
+    limit = 5
+  ) {
+    const result = await reportsService.getProductSalesRanking(shopId, {
+      preset,
+      order: 'top',
+      sortBy,
+      includeZeroSales: false,
+      limit,
+    });
+    return result.items;
+  },
+
+  async getReportsOverview(shopId: string, preset: ExtendedDatePreset) {
     const now = new Date();
     const { start, end } = getPresetDateRange(preset, now);
     const chartWindowStart =
@@ -902,138 +1207,93 @@ export const reportsService = {
     };
   },
 
-  async getProfitLoss(shopId: string, query: ProfitLossQueryInput) {
-    const now = new Date();
-    const start = query.startDate
-      ? startOfDay(new Date(query.startDate))
-      : startOfMonth(now);
-    const end = query.endDate
-      ? endOfDay(new Date(query.endDate))
-      : endOfDay(now);
+  async getPeriodMetrics(
+    shopId: string,
+    options: {
+      readonly preset?: ExtendedDatePreset;
+      readonly startDate?: string | null;
+      readonly endDate?: string | null;
+    } = {}
+  ) {
+    const { start, end } = resolveDateRange({
+      preset: options.preset ?? 'today',
+      startDate: options.startDate,
+      endDate: options.endDate,
+    });
+    return computePeriodFinancials(shopId, start, end);
+  },
 
-    const [sales, purchasesAgg, expenses, paymentsGrouped] = await Promise.all([
-      prisma.sale.findMany({
-        where: {
-          shopId,
-          deletedAt: null,
-          status: { in: ['completed', 'partial_return'] },
-          soldAt: { gte: start, lte: end },
-        },
-        select: {
-          grandTotalPaisa: true,
-          paidPaisa: true,
-          items: {
-            where: { deletedAt: null },
-            select: {
-              productId: true,
-              productName: true,
-              baseQuantity: true,
-              costPricePaisa: true,
-              netTotalPaisa: true,
-            },
-          },
-        },
-      }),
-      prisma.purchase.aggregate({
-        where: {
-          shopId,
-          deletedAt: null,
-          status: { in: ['completed', 'partial_return'] },
-          purchasedAt: { gte: start, lte: end },
-        },
-        _sum: { grandTotalPaisa: true },
-      }),
-      prisma.expense.findMany({
-        where: {
-          shopId,
-          deletedAt: null,
-          spentAt: { gte: start, lte: end },
-        },
-        select: {
-          categoryId: true,
-          amountPaisa: true,
-          category: { select: { name: true } },
-        },
-      }),
-      prisma.payment.groupBy({
-        by: ['method', 'direction'],
-        where: {
-          shopId,
-          deletedAt: null,
-          paidAt: { gte: start, lte: end },
-        },
-        _sum: { amountPaisa: true },
-        _count: { _all: true },
-      }),
+  async comparePeriods(
+    shopId: string,
+    periodA: {
+      readonly startDate: string;
+      readonly endDate: string;
+    },
+    periodB: {
+      readonly startDate: string;
+      readonly endDate: string;
+    }
+  ) {
+    const [a, b] = await Promise.all([
+      reportsService.getPeriodMetrics(shopId, periodA),
+      reportsService.getPeriodMetrics(shopId, periodB),
     ]);
 
-    const {
-      totalSalesPaisa,
-      totalCollectedPaisa,
-      totalDuePaisa,
-      totalCogsPaisa,
-      productPerformanceMap,
-    } = aggregateSalesPerformance(sales);
-
-    const { totalExpensesPaisa, expenseByCategory } =
-      summarizeExpensesByCategory(expenses);
-
-    const grossProfitPaisa = calculateGrossProfitPaisa(
-      totalSalesPaisa,
-      totalCogsPaisa
-    );
-    const netProfitPaisa = calculateNetProfitPaisa(
-      grossProfitPaisa,
-      totalExpensesPaisa
-    );
-
-    const topSellingProducts = Array.from(productPerformanceMap.values())
-      .map((item) => ({
-        productId: item.productId,
-        productName: item.productName,
-        quantitySold: item.quantitySold,
-        revenuePaisa: item.revenuePaisa,
-        grossProfitPaisa: calculateGrossProfitPaisa(
-          item.revenuePaisa,
-          item.cogsPaisa
-        ),
-      }))
-      .sort((a, b) => b.revenuePaisa - a.revenuePaisa)
-      .slice(0, 15);
-
-    const paymentMethodBreakdown = summarizePaymentMethods(paymentsGrouped).map(
-      (pm) => ({
-        method: pm.method,
-        inPaisa: pm.inPaisa,
-        outPaisa: pm.outPaisa,
-        netPaisa: pm.netPaisa,
-      })
-    );
+    const pctChange = (current: number, baseline: number): number | null => {
+      if (baseline === 0) return current === 0 ? 0 : null;
+      return Number((((current - baseline) / Math.abs(baseline)) * 100).toFixed(2));
+    };
 
     return {
-      range: {
-        startDate: start.toISOString(),
-        endDate: end.toISOString(),
+      periodA: a,
+      periodB: b,
+      delta: {
+        salesDeltaPaisa: b.totalSalesPaisa - a.totalSalesPaisa,
+        salesChangePercent: pctChange(b.totalSalesPaisa, a.totalSalesPaisa),
+        netProfitDeltaPaisa: b.netProfitPaisa - a.netProfitPaisa,
+        netProfitChangePercent: pctChange(b.netProfitPaisa, a.netProfitPaisa),
+        expensesDeltaPaisa: b.totalExpensesPaisa - a.totalExpensesPaisa,
+        expensesChangePercent: pctChange(
+          b.totalExpensesPaisa,
+          a.totalExpensesPaisa
+        ),
+        salesCountDelta: b.salesCount - a.salesCount,
       },
-      totalSalesPaisa,
-      totalCollectedPaisa,
-      totalDuePaisa,
-      totalPurchasesPaisa: purchasesAgg._sum.grandTotalPaisa ?? 0,
-      totalCogsPaisa,
-      grossProfitPaisa,
-      totalExpensesPaisa,
-      netProfitPaisa,
-      profitMarginPercent: calculateProfitMarginPercent(
-        netProfitPaisa,
-        totalSalesPaisa
-      ),
-      expenseByCategory: expenseByCategory.map((c) => ({
+    };
+  },
+
+  async getProfitLoss(shopId: string, query: ProfitLossQueryInput) {
+    const { start, end } = resolveDateRange({
+      preset: 'month',
+      startDate: query.startDate,
+      endDate: query.endDate,
+    });
+    const financials = await computePeriodFinancials(shopId, start, end);
+
+    return {
+      range: financials.range,
+      totalSalesPaisa: financials.totalSalesPaisa,
+      totalCollectedPaisa: financials.totalCollectedPaisa,
+      totalDuePaisa: financials.totalDuePaisa,
+      totalPurchasesPaisa: financials.totalPurchasesPaisa,
+      totalCogsPaisa: financials.totalCogsPaisa,
+      grossProfitPaisa: financials.grossProfitPaisa,
+      totalExpensesPaisa: financials.totalExpensesPaisa,
+      netProfitPaisa: financials.netProfitPaisa,
+      profitMarginPercent: financials.profitMarginPercent,
+      expenseByCategory: financials.expenseByCategory.map((c) => ({
         categoryId: c.categoryId,
         categoryName: c.categoryName,
         amountPaisa: c.amountPaisa,
       })),
-      topSellingProducts,
-      paymentMethodBreakdown,
+      topSellingProducts: financials.topSellingProducts.map((p) => ({
+        productId: p.productId,
+        productName: p.productName,
+        quantitySold: p.quantitySold,
+        revenuePaisa: p.revenuePaisa,
+        grossProfitPaisa: p.grossProfitPaisa,
+      })),
+      paymentMethodBreakdown: financials.paymentMethodBreakdown,
     };
   },
 };

@@ -25,6 +25,7 @@ import { reportsRouter } from './modules/reports/reports.routes';
 import { salesRouter } from './modules/sales/sales.routes';
 import { shopsRouter } from './modules/shops/shops.routes';
 import { usersRouter } from './modules/users/users.routes';
+import { voiceRouter } from './modules/voice/voice.routes';
 
 export function createApp(): Express {
   const app = express();
@@ -81,6 +82,7 @@ export function createApp(): Express {
   }
 
   app.use(generalRateLimiter);
+  app.use('/api/v1/voice', voiceRouter);
   app.use(express.json({ limit: '100kb' }));
   app.use(express.urlencoded({ extended: false, limit: '100kb' }));
 
