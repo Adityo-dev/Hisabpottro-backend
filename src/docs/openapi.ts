@@ -326,6 +326,13 @@ export function buildOpenApiSpec(port: number): JsonRecord {
         },
       },
       '/api/v1/users/{id}': {
+        get: {
+          tags: ['Users'],
+          summary: 'একজন স্টাফ/সদস্যের বিবরণ ও কাজের ইতিহাস',
+          security: authSecurity,
+          parameters: [uuidIdParam],
+          responses: okResponses(),
+        },
         patch: {
           tags: ['Users'],
           summary: 'ইউজারের রোল বা তথ্য আপডেট',

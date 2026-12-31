@@ -19,6 +19,12 @@ export const usersController = {
     sendSuccess(res, items, 200, meta);
   },
 
+  async getById(req: Request, res: Response) {
+    const { id } = getParams<{ id: string }>(res);
+    const data = await usersService.getUserDetail(req.auth!.shopId, id);
+    sendSuccess(res, data);
+  },
+
   async create(req: Request, res: Response) {
     const input = getBody<CreateUserInput>(res);
     const data = await usersService.createUser(

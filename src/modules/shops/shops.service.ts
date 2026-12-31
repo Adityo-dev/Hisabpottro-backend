@@ -7,14 +7,37 @@ import type { UpdateShopInput, UpdateShopSettingsInput } from './shops.schema';
 
 export const shopsService = {
   async getShopDetails(shopId: string) {
-    const shop = await prisma.shop.findFirst({
-      where: { id: shopId, deletedAt: null },
-      include: { settings: true },
-    });
+    const [
+      shop,
+      productsCount,
+      salesCount,
+      customersCount,
+      purchasesCount,
+      expensesCount,
+    ] = await Promise.all([
+      prisma.shop.findFirst({
+        where: { id: shopId, deletedAt: null },
+        include: { settings: true },
+      }),
+      prisma.product.count({ where: { shopId, deletedAt: null } }),
+      prisma.sale.count({ where: { shopId, deletedAt: null } }),
+      prisma.customer.count({ where: { shopId, deletedAt: null } }),
+      prisma.purchase.count({ where: { shopId, deletedAt: null } }),
+      prisma.expense.count({ where: { shopId, deletedAt: null } }),
+    ]);
     if (!shop) {
       throw AppError.notFound('দোকানের তথ্য পাওয়া যায়নি');
     }
-    return shop;
+    return {
+      ...shop,
+      stats: {
+        productsCount,
+        salesCount,
+        customersCount,
+        purchasesCount,
+        expensesCount,
+      },
+    };
   },
 
   async updateShop(

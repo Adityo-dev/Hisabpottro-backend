@@ -16,6 +16,7 @@ const router = Router();
 router.use(authenticate, requirePermission('users.manage'));
 
 router.get('/', validateQuery(paginationQuerySchema), usersController.list);
+router.get('/:id', validateParams(uuidParamSchema), usersController.getById);
 router.post('/', validateBody(createUserSchema), usersController.create);
 router.patch(
   '/:id',

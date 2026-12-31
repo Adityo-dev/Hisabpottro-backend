@@ -18,6 +18,8 @@ export const updateUserSchema = z
     phone: phoneSchema.optional(),
     role: z.enum(['owner', 'admin', 'manager', 'cashier', 'staff']).optional(),
     isActive: z.boolean().optional(),
+    password: z.string().trim().min(8).max(72).optional(),
+    pin: pinSchema.optional(),
   })
   .strict();
 
