@@ -6,6 +6,8 @@ import type {
   CreateCustomerInput,
   CreateSupplierInput,
   CustomerKhataEntryInput,
+  CustomerListQuery,
+  SupplierListQuery,
   SupplierPaymentInput,
   UpdateCustomerInput,
   UpdateSupplierInput,
@@ -14,12 +16,13 @@ import { partiesService } from './parties.service';
 
 export const partiesController = {
   async listCustomers(req: Request, res: Response) {
-    const query = getQuery<{ page: number; limit: number; search?: string }>(res);
+    const query = getQuery<CustomerListQuery>(res);
     const { items, meta } = await partiesService.listCustomers(
       req.auth!.shopId,
       query.page,
       query.limit,
-      query.search
+      query.search,
+      query.dueOnly
     );
     sendSuccess(res, items, 200, meta);
   },
@@ -66,12 +69,13 @@ export const partiesController = {
   },
 
   async listSuppliers(req: Request, res: Response) {
-    const query = getQuery<{ page: number; limit: number; search?: string }>(res);
+    const query = getQuery<SupplierListQuery>(res);
     const { items, meta } = await partiesService.listSuppliers(
       req.auth!.shopId,
       query.page,
       query.limit,
-      query.search
+      query.search,
+      query.payableOnly
     );
     sendSuccess(res, items, 200, meta);
   },

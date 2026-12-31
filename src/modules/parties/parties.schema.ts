@@ -5,6 +5,20 @@ import {
   phoneSchema,
   positivePaisaSchema,
 } from '../../common/utils/digits';
+import { paginationQuerySchema } from '../../common/utils/pagination';
+
+const booleanQueryParam = z
+  .enum(['true', 'false'])
+  .transform((val) => val === 'true')
+  .optional();
+
+export const customerListQuerySchema = paginationQuerySchema.extend({
+  dueOnly: booleanQueryParam,
+});
+
+export const supplierListQuerySchema = paginationQuerySchema.extend({
+  payableOnly: booleanQueryParam,
+});
 
 export const paymentMethodSchema = z.enum([
   'cash',
@@ -36,7 +50,7 @@ export const customerKhataEntrySchema = z
     mode: z.enum(['due', 'collection']),
     amountPaisa: positivePaisaSchema,
     method: paymentMethodSchema.default('cash'),
-    note: z.string().trim().max(300).optional(),
+    note: z.string().trim().max(300).nullable().optional(),
   })
   .strict();
 
@@ -60,10 +74,12 @@ export const supplierPaymentSchema = z
   .object({
     amountPaisa: positivePaisaSchema,
     method: paymentMethodSchema.default('cash'),
-    note: z.string().trim().max(300).optional(),
+    note: z.string().trim().max(300).nullable().optional(),
   })
   .strict();
 
+export type CustomerListQuery = z.infer<typeof customerListQuerySchema>;
+export type SupplierListQuery = z.infer<typeof supplierListQuerySchema>;
 export type CreateCustomerInput = z.infer<typeof createCustomerSchema>;
 export type UpdateCustomerInput = z.infer<typeof updateCustomerSchema>;
 export type CustomerKhataEntryInput = z.infer<typeof customerKhataEntrySchema>;

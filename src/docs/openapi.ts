@@ -28,6 +28,8 @@ import {
   createCustomerSchema,
   createSupplierSchema,
   customerKhataEntrySchema,
+  customerListQuerySchema,
+  supplierListQuerySchema,
   supplierPaymentSchema,
   updateCustomerSchema,
   updateSupplierSchema,
@@ -561,7 +563,7 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           tags: ['Customers'],
           summary: 'কাস্টমার ও তাদের বাকি স্থিতি তালিকা',
           security: authSecurity,
-          parameters: queryParamsFromZod(paginationQuerySchema),
+          parameters: queryParamsFromZod(customerListQuerySchema),
           responses: okResponses(),
         },
         post: {
@@ -604,7 +606,7 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           tags: ['Suppliers'],
           summary: 'সাপ্লায়ার ও তাদের দেনা স্থিতি তালিকা',
           security: authSecurity,
-          parameters: queryParamsFromZod(paginationQuerySchema),
+          parameters: queryParamsFromZod(supplierListQuerySchema),
           responses: okResponses(),
         },
         post: {

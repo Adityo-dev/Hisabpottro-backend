@@ -8,12 +8,13 @@ import {
   validateQuery,
 } from '../../common/middleware/validate';
 import { uuidParamSchema } from '../../common/utils/digits';
-import { paginationQuerySchema } from '../../common/utils/pagination';
 import { partiesController } from './parties.controller';
 import {
   createCustomerSchema,
   createSupplierSchema,
   customerKhataEntrySchema,
+  customerListQuerySchema,
+  supplierListQuerySchema,
   supplierPaymentSchema,
   updateCustomerSchema,
   updateSupplierSchema,
@@ -25,7 +26,7 @@ router.use('/suppliers', authenticate);
 
 router.get(
   '/customers',
-  validateQuery(paginationQuerySchema),
+  validateQuery(customerListQuerySchema),
   partiesController.listCustomers
 );
 router.post(
@@ -56,7 +57,7 @@ router.post(
 
 router.get(
   '/suppliers',
-  validateQuery(paginationQuerySchema),
+  validateQuery(supplierListQuerySchema),
   partiesController.listSuppliers
 );
 router.post(

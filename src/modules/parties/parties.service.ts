@@ -1,5 +1,6 @@
 import { AppError } from '../../common/errors/AppError';
 import { recordAuditLog } from '../../common/utils/audit';
+import { normalizeDigitsToEnglish } from '../../common/utils/digits';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { prisma } from '../../config/prisma';
 import type {
@@ -11,27 +12,142 @@ import type {
   UpdateSupplierInput,
 } from './parties.schema';
 
+type PartyKind = 'customer' | 'supplier';
+
+async function buildLedgerTotalsMap(shopId: string, partyType: PartyKind) {
+  const rows = await prisma.ledgerEntry.groupBy({
+    by: ['partyId'],
+    where: { shopId, partyType, deletedAt: null },
+    _sum: { debitPaisa: true, creditPaisa: true },
+  });
+
+  const totals = new Map<string, { debitPaisa: number; creditPaisa: number }>();
+  for (const row of rows) {
+    totals.set(row.partyId, {
+      debitPaisa: row._sum.debitPaisa ?? 0,
+      creditPaisa: row._sum.creditPaisa ?? 0,
+    });
+  }
+  return totals;
+}
+
+function buildPartySearchOr(
+  search: string | undefined,
+  textFields: readonly ('name' | 'companyName' | 'address')[]
+) {
+  const trimmed = search?.trim();
+  if (!trimmed) return undefined;
+  const normalizedPhone = normalizeDigitsToEnglish(trimmed);
+  const orClauses: Record<string, unknown>[] = textFields.map((field) => ({
+    [field]: { contains: trimmed, mode: 'insensitive' as const },
+  }));
+  orClauses.push({ phone: { contains: normalizedPhone } });
+  if (normalizedPhone !== trimmed) {
+    orClauses.push({ phone: { contains: trimmed } });
+  }
+  return orClauses;
+}
+
+async function fetchPartyPaymentsAndMethodMap(
+  shopId: string,
+  partyType: PartyKind,
+  partyId: string,
+  ledgerEntries: readonly { referenceType: string; referenceId: string }[]
+) {
+  const recentPayments = await prisma.payment.findMany({
+    where: { shopId, partyType, partyId, deletedAt: null },
+    orderBy: { paidAt: 'desc' },
+    take: 200,
+  });
+
+  const paymentMethodMap = new Map<string, string>();
+  for (const p of recentPayments) {
+    paymentMethodMap.set(p.id, p.method);
+  }
+
+  const missingPaymentIds = Array.from(
+    new Set(
+      ledgerEntries
+        .filter(
+          (entry) =>
+            entry.referenceType === 'payment' &&
+            !paymentMethodMap.has(entry.referenceId)
+        )
+        .map((entry) => entry.referenceId)
+    )
+  );
+
+  if (missingPaymentIds.length > 0) {
+    const extraPayments = await prisma.payment.findMany({
+      where: { shopId, id: { in: missingPaymentIds }, deletedAt: null },
+      select: { id: true, method: true },
+    });
+    for (const p of extraPayments) {
+      paymentMethodMap.set(p.id, p.method);
+    }
+  }
+
+  const paymentHistory = recentPayments.slice(0, 60).map((p) => ({
+    id: p.id,
+    method: p.method,
+    amountPaisa: p.amountPaisa,
+    note: p.note,
+    paidAt: p.paidAt,
+  }));
+
+  return { paymentMethodMap, paymentHistory };
+}
+
 export const partiesService = {
   async listCustomers(
     shopId: string,
     page: number,
     limit: number,
-    search?: string
+    search?: string,
+    dueOnly = false
   ) {
+    const [totalsMap, saleAgg] = await Promise.all([
+      buildLedgerTotalsMap(shopId, 'customer'),
+      prisma.sale.groupBy({
+        by: ['customerId'],
+        where: {
+          shopId,
+          deletedAt: null,
+          status: { not: 'void' },
+          customerId: { not: null },
+        },
+        _sum: { grandTotalPaisa: true },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const saleStatsMap = new Map<
+      string,
+      { totalPurchasePaisa: number; saleCount: number }
+    >();
+    for (const row of saleAgg) {
+      if (!row.customerId) continue;
+      saleStatsMap.set(row.customerId, {
+        totalPurchasePaisa: row._sum.grandTotalPaisa ?? 0,
+        saleCount: row._count._all,
+      });
+    }
+
+    const dueCustomerIds = dueOnly
+      ? Array.from(totalsMap.entries())
+          .filter(([, totals]) => totals.debitPaisa - totals.creditPaisa > 0)
+          .map(([id]) => id)
+      : undefined;
+
+    const searchOr = buildPartySearchOr(search, ['name', 'address']);
     const where = {
       shopId,
       deletedAt: null,
-      ...(search
-        ? {
-            OR: [
-              { name: { contains: search, mode: 'insensitive' as const } },
-              { phone: { contains: search } },
-            ],
-          }
-        : {}),
+      ...(dueOnly ? { id: { in: dueCustomerIds } } : {}),
+      ...(searchOr ? { OR: searchOr } : {}),
     };
 
-    const [total, customers, ledgerAgg] = await Promise.all([
+    const [total, customers] = await Promise.all([
       prisma.customer.count({ where }),
       prisma.customer.findMany({
         where,
@@ -39,25 +155,24 @@ export const partiesService = {
         skip: (page - 1) * limit,
         take: limit,
       }),
-      prisma.ledgerEntry.groupBy({
-        by: ['partyId'],
-        where: { shopId, partyType: 'customer', deletedAt: null },
-        _sum: { debitPaisa: true, creditPaisa: true },
-      }),
     ]);
 
-    const dueMap = new Map<string, number>();
-    for (const row of ledgerAgg) {
-      const net =
-        (row._sum.debitPaisa ?? 0) - (row._sum.creditPaisa ?? 0);
-      dueMap.set(row.partyId, Math.max(0, net));
-    }
-
     return {
-      items: customers.map((c) => ({
-        ...c,
-        currentDuePaisa: dueMap.get(c.id) ?? 0,
-      })),
+      items: customers.map((c) => {
+        const totals = totalsMap.get(c.id) ?? { debitPaisa: 0, creditPaisa: 0 };
+        const saleStats = saleStatsMap.get(c.id) ?? {
+          totalPurchasePaisa: 0,
+          saleCount: 0,
+        };
+        return {
+          ...c,
+          totalPurchasePaisa: saleStats.totalPurchasePaisa,
+          totalDebitPaisa: totals.debitPaisa,
+          totalPaidPaisa: totals.creditPaisa,
+          currentDuePaisa: Math.max(0, totals.debitPaisa - totals.creditPaisa),
+          saleCount: saleStats.saleCount,
+        };
+      }),
       meta: buildPaginationMeta(page, limit, total),
     };
   },
@@ -70,24 +185,93 @@ export const partiesService = {
       throw AppError.notFound('কাস্টমার পাওয়া যায়নি');
     }
 
-    const entries = await prisma.ledgerEntry.findMany({
-      where: { shopId, partyType: 'customer', partyId: customerId, deletedAt: null },
-      orderBy: { entryDate: 'desc' },
-    });
+    const [rawEntries, saleAgg] = await Promise.all([
+      prisma.ledgerEntry.findMany({
+        where: {
+          shopId,
+          partyType: 'customer',
+          partyId: customerId,
+          deletedAt: null,
+        },
+        orderBy: [{ entryDate: 'asc' }, { createdAt: 'asc' }],
+      }),
+      prisma.sale.aggregate({
+        where: {
+          shopId,
+          customerId,
+          deletedAt: null,
+          status: { not: 'void' },
+        },
+        _sum: { grandTotalPaisa: true },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const saleIds = Array.from(
+      new Set(
+        rawEntries
+          .filter((entry) => entry.referenceType === 'sale')
+          .map((entry) => entry.referenceId)
+      )
+    );
+
+    const [{ paymentMethodMap, paymentHistory }, sales] = await Promise.all([
+      fetchPartyPaymentsAndMethodMap(shopId, 'customer', customerId, rawEntries),
+      saleIds.length > 0
+        ? prisma.sale.findMany({
+            where: { shopId, id: { in: saleIds }, deletedAt: null },
+            select: { id: true, invoiceNo: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const saleInvoiceMap = new Map<string, string>();
+    for (const sale of sales) {
+      saleInvoiceMap.set(sale.id, sale.invoiceNo);
+    }
 
     let totalDebitPaisa = 0;
     let totalCreditPaisa = 0;
-    for (const entry of entries) {
+    let runningBalancePaisa = 0;
+    const chronological = rawEntries.map((entry) => {
       totalDebitPaisa += entry.debitPaisa;
       totalCreditPaisa += entry.creditPaisa;
-    }
+      runningBalancePaisa += entry.debitPaisa - entry.creditPaisa;
+      return {
+        ...entry,
+        runningBalancePaisa,
+        paymentMethod:
+          entry.referenceType === 'payment'
+            ? (paymentMethodMap.get(entry.referenceId) ?? null)
+            : null,
+        invoiceNo:
+          entry.referenceType === 'sale'
+            ? (saleInvoiceMap.get(entry.referenceId) ?? null)
+            : null,
+      };
+    });
+
+    const currentDuePaisa = Math.max(0, totalDebitPaisa - totalCreditPaisa);
+    const totalPurchasePaisa = saleAgg._sum.grandTotalPaisa ?? 0;
+    const saleCount = saleAgg._count._all;
 
     return {
-      customer,
+      customer: {
+        ...customer,
+        totalPurchasePaisa,
+        totalDebitPaisa,
+        totalPaidPaisa: totalCreditPaisa,
+        currentDuePaisa,
+        saleCount,
+      },
       totalDebitPaisa,
       totalCreditPaisa,
-      currentDuePaisa: Math.max(0, totalDebitPaisa - totalCreditPaisa),
-      entries,
+      totalPaidPaisa: totalCreditPaisa,
+      totalPurchasePaisa,
+      saleCount,
+      currentDuePaisa,
+      entries: chronological.reverse(),
+      paymentHistory,
     };
   },
 
@@ -131,7 +315,14 @@ export const partiesService = {
         entityId: customer.id,
       });
 
-      return { ...customer, currentDuePaisa: input.openingDuePaisa };
+        return {
+          ...customer,
+          totalPurchasePaisa: 0,
+          totalDebitPaisa: input.openingDuePaisa,
+          totalPaidPaisa: 0,
+          currentDuePaisa: input.openingDuePaisa,
+          saleCount: 0,
+        };
     });
   },
 
@@ -181,6 +372,7 @@ export const partiesService = {
 
       const now = new Date();
       if (input.mode === 'due') {
+        const dueNote = input.note?.trim() || 'সরাসরি খাতা বাকি';
         const entry = await tx.ledgerEntry.create({
           data: {
             shopId,
@@ -191,7 +383,7 @@ export const partiesService = {
             creditPaisa: 0,
             referenceType: 'khata_due',
             referenceId: customer.id,
-            note: input.note ?? 'সরাসরি খাতা বাকি',
+            note: dueNote,
             entryDate: now,
           },
         });
@@ -207,6 +399,7 @@ export const partiesService = {
         return entry;
       }
 
+      const collectionNote = input.note?.trim() || 'বাকি আদায়';
       const payment = await tx.payment.create({
         data: {
           shopId,
@@ -217,7 +410,7 @@ export const partiesService = {
           direction: 'in',
           method: input.method,
           amountPaisa: input.amountPaisa,
-          note: input.note ?? 'বাকি আদায়',
+          note: collectionNote,
           paidAt: now,
           recordedBy: actorUserId,
         },
@@ -233,7 +426,7 @@ export const partiesService = {
           creditPaisa: input.amountPaisa,
           referenceType: 'payment',
           referenceId: payment.id,
-          note: input.note ?? 'বাকি আদায়',
+          note: collectionNote,
           entryDate: now,
         },
       });
@@ -271,28 +464,49 @@ export const partiesService = {
     shopId: string,
     page: number,
     limit: number,
-    search?: string
+    search?: string,
+    payableOnly = false
   ) {
+    const [totalsMap, purchaseAgg] = await Promise.all([
+      buildLedgerTotalsMap(shopId, 'supplier'),
+      prisma.purchase.groupBy({
+        by: ['supplierId'],
+        where: {
+          shopId,
+          deletedAt: null,
+          status: { not: 'void' },
+        },
+        _sum: { grandTotalPaisa: true },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const purchaseStatsMap = new Map<
+      string,
+      { totalPurchasePaisa: number; purchaseCount: number }
+    >();
+    for (const row of purchaseAgg) {
+      purchaseStatsMap.set(row.supplierId, {
+        totalPurchasePaisa: row._sum.grandTotalPaisa ?? 0,
+        purchaseCount: row._count._all,
+      });
+    }
+
+    const payableSupplierIds = payableOnly
+      ? Array.from(totalsMap.entries())
+          .filter(([, totals]) => totals.creditPaisa - totals.debitPaisa > 0)
+          .map(([id]) => id)
+      : undefined;
+
+    const searchOr = buildPartySearchOr(search, ['name', 'companyName', 'address']);
     const where = {
       shopId,
       deletedAt: null,
-      ...(search
-        ? {
-            OR: [
-              { name: { contains: search, mode: 'insensitive' as const } },
-              {
-                companyName: {
-                  contains: search,
-                  mode: 'insensitive' as const,
-                },
-              },
-              { phone: { contains: search } },
-            ],
-          }
-        : {}),
+      ...(payableOnly ? { id: { in: payableSupplierIds } } : {}),
+      ...(searchOr ? { OR: searchOr } : {}),
     };
 
-    const [total, suppliers, ledgerAgg] = await Promise.all([
+    const [total, suppliers] = await Promise.all([
       prisma.supplier.count({ where }),
       prisma.supplier.findMany({
         where,
@@ -300,25 +514,23 @@ export const partiesService = {
         skip: (page - 1) * limit,
         take: limit,
       }),
-      prisma.ledgerEntry.groupBy({
-        by: ['partyId'],
-        where: { shopId, partyType: 'supplier', deletedAt: null },
-        _sum: { debitPaisa: true, creditPaisa: true },
-      }),
     ]);
 
-    const payableMap = new Map<string, number>();
-    for (const row of ledgerAgg) {
-      const net =
-        (row._sum.creditPaisa ?? 0) - (row._sum.debitPaisa ?? 0);
-      payableMap.set(row.partyId, Math.max(0, net));
-    }
-
     return {
-      items: suppliers.map((s) => ({
-        ...s,
-        currentPayablePaisa: payableMap.get(s.id) ?? 0,
-      })),
+      items: suppliers.map((s) => {
+        const totals = totalsMap.get(s.id) ?? { debitPaisa: 0, creditPaisa: 0 };
+        const purchaseStats = purchaseStatsMap.get(s.id) ?? {
+          totalPurchasePaisa: 0,
+          purchaseCount: 0,
+        };
+        return {
+          ...s,
+          totalPurchasePaisa: purchaseStats.totalPurchasePaisa,
+          totalPaidPaisa: totals.debitPaisa,
+          currentPayablePaisa: Math.max(0, totals.creditPaisa - totals.debitPaisa),
+          purchaseCount: purchaseStats.purchaseCount,
+        };
+      }),
       meta: buildPaginationMeta(page, limit, total),
     };
   },
@@ -331,24 +543,73 @@ export const partiesService = {
       throw AppError.notFound('সাপ্লায়ার পাওয়া যায়নি');
     }
 
-    const entries = await prisma.ledgerEntry.findMany({
-      where: { shopId, partyType: 'supplier', partyId: supplierId, deletedAt: null },
-      orderBy: { entryDate: 'desc' },
-    });
+    const [rawEntries, purchaseAgg] = await Promise.all([
+      prisma.ledgerEntry.findMany({
+        where: {
+          shopId,
+          partyType: 'supplier',
+          partyId: supplierId,
+          deletedAt: null,
+        },
+        orderBy: [{ entryDate: 'asc' }, { createdAt: 'asc' }],
+      }),
+      prisma.purchase.aggregate({
+        where: {
+          shopId,
+          supplierId,
+          deletedAt: null,
+          status: { not: 'void' },
+        },
+        _sum: { grandTotalPaisa: true },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const { paymentMethodMap, paymentHistory } =
+      await fetchPartyPaymentsAndMethodMap(
+        shopId,
+        'supplier',
+        supplierId,
+        rawEntries
+      );
 
     let totalCreditPaisa = 0;
     let totalDebitPaisa = 0;
-    for (const entry of entries) {
+    let runningPayablePaisa = 0;
+    const chronological = rawEntries.map((entry) => {
       totalCreditPaisa += entry.creditPaisa;
       totalDebitPaisa += entry.debitPaisa;
-    }
+      runningPayablePaisa += entry.creditPaisa - entry.debitPaisa;
+      return {
+        ...entry,
+        runningPayablePaisa,
+        paymentMethod:
+          entry.referenceType === 'payment'
+            ? (paymentMethodMap.get(entry.referenceId) ?? null)
+            : null,
+      };
+    });
+
+    const currentPayablePaisa = Math.max(0, totalCreditPaisa - totalDebitPaisa);
+    const totalPurchasePaisa = purchaseAgg._sum.grandTotalPaisa ?? 0;
+    const purchaseCount = purchaseAgg._count._all;
 
     return {
-      supplier,
+      supplier: {
+        ...supplier,
+        totalPurchasePaisa,
+        totalPaidPaisa: totalDebitPaisa,
+        currentPayablePaisa,
+        purchaseCount,
+      },
       totalCreditPaisa,
       totalDebitPaisa,
-      currentPayablePaisa: Math.max(0, totalCreditPaisa - totalDebitPaisa),
-      entries,
+      totalPaidPaisa: totalDebitPaisa,
+      totalPurchasePaisa,
+      purchaseCount,
+      currentPayablePaisa,
+      entries: chronological.reverse(),
+      paymentHistory,
     };
   },
 
@@ -393,7 +654,13 @@ export const partiesService = {
         entityId: supplier.id,
       });
 
-      return { ...supplier, currentPayablePaisa: input.openingPayablePaisa };
+      return {
+        ...supplier,
+        totalPurchasePaisa: 0,
+        totalPaidPaisa: 0,
+        currentPayablePaisa: input.openingPayablePaisa,
+        purchaseCount: 0,
+      };
     });
   },
 
@@ -441,6 +708,7 @@ export const partiesService = {
       }
 
       const now = new Date();
+      const paymentNote = input.note?.trim() || 'সাপ্লায়ার দেনা পরিশোধ';
       const payment = await tx.payment.create({
         data: {
           shopId,
@@ -451,7 +719,7 @@ export const partiesService = {
           direction: 'out',
           method: input.method,
           amountPaisa: input.amountPaisa,
-          note: input.note ?? 'সাপ্লায়ার দেনা পরিশোধ',
+          note: paymentNote,
           paidAt: now,
           recordedBy: actorUserId,
         },
@@ -467,7 +735,7 @@ export const partiesService = {
           creditPaisa: 0,
           referenceType: 'payment',
           referenceId: payment.id,
-          note: input.note ?? 'সাপ্লায়ার পরিশোধ',
+          note: paymentNote,
           entryDate: now,
         },
       });
