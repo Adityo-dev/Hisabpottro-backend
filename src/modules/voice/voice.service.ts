@@ -94,7 +94,9 @@ export const voiceService = {
     return {
       voiceAssistantEnabled: shop.settings?.voiceAssistantEnabled ?? true,
       aiSpeechEnabled: Boolean(env.GEMINI_API_KEY),
-      neuralVoiceEnabled: Boolean(env.GEMINI_API_KEY),
+      neuralVoiceEnabled: Boolean(
+        env.GEMINI_API_KEY || env.AZURE_SPEECH_KEY || env.GOOGLE_TTS_API_KEY
+      ),
       model: env.GEMINI_VOICE_MODEL,
       supportedIntents: VOICE_INTENTS.filter((i) => i !== 'unknown'),
     };
@@ -108,6 +110,7 @@ export const voiceService = {
       mimeType: tts.mimeType,
       spokenText: tts.spokenText,
       model: tts.model,
+      quotaExhausted: Boolean(tts.quotaExhausted),
     };
   },
 

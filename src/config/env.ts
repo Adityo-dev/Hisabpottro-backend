@@ -32,6 +32,9 @@ const envSchema = z
     CLOUDINARY_BASE_FOLDER: z.string().default('hisabpottro'),
     GEMINI_API_KEY: z.string().trim().default(''),
     GEMINI_VOICE_MODEL: z.string().trim().default('gemini-3.5-flash-lite'),
+    GOOGLE_TTS_API_KEY: z.string().trim().default(''),
+    AZURE_SPEECH_KEY: z.string().trim().default(''),
+    AZURE_SPEECH_REGION: z.string().trim().default('southeastasia'),
   })
   .superRefine((val, ctx) => {
     if (val.JWT_ACCESS_SECRET === val.JWT_REFRESH_SECRET) {

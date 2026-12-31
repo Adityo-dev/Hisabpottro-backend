@@ -127,8 +127,105 @@ interface TtsCacheEntry {
 }
 
 const ttsCache = new Map<string, TtsCacheEntry>();
-const MAX_TTS_CACHE = 40;
-const TTS_CACHE_TTL_MS = 15 * 60 * 1000;
+const modelCooldownUntil = new Map<string, number>();
+const MAX_TTS_CACHE = 100;
+const TTS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MODEL_429_COOLDOWN_MS = 10 * 60 * 1000;
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function storeTtsCache(
+  cacheKey: string,
+  entry: Omit<TtsCacheEntry, 'expiresAt'>
+): void {
+  if (ttsCache.size >= MAX_TTS_CACHE) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (oldestKey) ttsCache.delete(oldestKey);
+  }
+  ttsCache.set(cacheKey, {
+    ...entry,
+    expiresAt: Date.now() + TTS_CACHE_TTL_MS,
+  });
+}
+
+async function synthesizeWithAzureSpeech(
+  spokenText: string,
+  locale: 'bn' | 'en'
+): Promise<{ readonly audioBase64: string; readonly model: string } | null> {
+  if (!env.AZURE_SPEECH_KEY) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9_000);
+  try {
+    const voiceName =
+      locale === 'en' ? 'en-US-JennyNeural' : 'bn-BD-NabanitaNeural';
+    const langTag = locale === 'en' ? 'en-US' : 'bn-BD';
+    const ssml = `<speak version='1.0' xml:lang='${langTag}'><voice name='${voiceName}'>${escapeXml(spokenText)}</voice></speak>`;
+    const endpoint = `https://${encodeURIComponent(env.AZURE_SPEECH_REGION)}.tts.speech.microsoft.com/cognitiveservices/v1`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Ocp-Apim-Subscription-Key': env.AZURE_SPEECH_KEY,
+        'Content-Type': 'application/ssml+xml',
+        'X-Microsoft-OutputFormat': 'riff-24khz-16bit-mono-pcm',
+      },
+      signal: controller.signal,
+      body: ssml,
+    });
+    if (!res.ok) return null;
+    const arrayBuf = await res.arrayBuffer();
+    if (arrayBuf.byteLength === 0) return null;
+    return {
+      audioBase64: Buffer.from(arrayBuf).toString('base64'),
+      model: voiceName,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function synthesizeWithGoogleCloudTts(
+  spokenText: string,
+  locale: 'bn' | 'en'
+): Promise<{ readonly audioBase64: string; readonly model: string } | null> {
+  if (!env.GOOGLE_TTS_API_KEY) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9_000);
+  try {
+    const voiceName = locale === 'en' ? 'en-US-Wavenet-F' : 'bn-IN-Wavenet-A';
+    const languageCode = locale === 'en' ? 'en-US' : 'bn-IN';
+    const endpoint = `https://texttospeech.googleapis.com/v1/text:synthesize?key=${encodeURIComponent(env.GOOGLE_TTS_API_KEY)}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        input: { text: spokenText },
+        voice: { languageCode, name: voiceName, ssmlGender: 'FEMALE' },
+        audioConfig: { audioEncoding: 'LINEAR16', sampleRateHertz: 24_000 },
+      }),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { audioContent?: string };
+    if (!json.audioContent) return null;
+    return {
+      audioBase64: json.audioContent,
+      model: voiceName,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function synthesizeSpeechWithGemini(
   rawText: string,
@@ -138,10 +235,17 @@ export async function synthesizeSpeechWithGemini(
   readonly mimeType: string | null;
   readonly spokenText: string;
   readonly model: string | null;
+  readonly quotaExhausted?: boolean;
 }> {
   const spokenText = formatTextForHumanSpeech(rawText, locale);
-  if (!spokenText || !env.GEMINI_API_KEY) {
-    return { audioBase64: null, mimeType: null, spokenText, model: null };
+  if (!spokenText) {
+    return {
+      audioBase64: null,
+      mimeType: null,
+      spokenText,
+      model: null,
+      quotaExhausted: false,
+    };
   }
 
   const cacheKey = `${locale}:${spokenText}`;
@@ -152,100 +256,149 @@ export async function synthesizeSpeechWithGemini(
       mimeType: cached.mimeType,
       spokenText,
       model: cached.model,
+      quotaExhausted: false,
     };
   }
 
-  const modelCandidates = [
-    'gemini-3.8-flash-lite-tts',
-    'gemini-3.8-flash-tts',
-    'gemini-2.5-flash-preview-tts',
-  ];
+  let sawRateLimit = false;
+  if (env.GEMINI_API_KEY) {
+    const modelCandidates = [
+      'gemini-3.8-flash-lite-tts',
+      'gemini-3.1-flash-tts-preview',
+      'gemini-3.8-flash-tts',
+      'gemini-2.5-flash-preview-tts',
+    ];
 
-  for (const model of modelCandidates) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 14_000);
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': env.GEMINI_API_KEY,
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: spokenText }],
-            },
-          ],
-          generationConfig: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: 'Aoede',
-                },
-              },
-            },
-          },
-        }),
-      });
-
-      if (!response.ok) {
-        if (
-          response.status === 404 ||
-          response.status === 429 ||
-          response.status === 503
-        ) {
-          continue;
-        }
-        return { audioBase64: null, mimeType: null, spokenText, model: null };
-      }
-
-      const json = (await response.json()) as {
-        candidates?: Array<{
-          content?: {
-            parts?: Array<{
-              inlineData?: { data?: string; mimeType?: string };
-            }>;
-          };
-        }>;
-      };
-      const inline = json.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-      if (!inline?.data) {
+    const now = Date.now();
+    for (const model of modelCandidates) {
+      const blockedUntil = modelCooldownUntil.get(model);
+      if (blockedUntil && blockedUntil > now) {
+        sawRateLimit = true;
         continue;
       }
 
-      const rawMime = (inline.mimeType ?? 'audio/wav').toLowerCase();
-      const wavBase64 = rawMime.includes('l16') || rawMime.includes('pcm')
-        ? wrapPcm16AsWav(inline.data, rawMime)
-        : inline.data;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8_500);
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': env.GEMINI_API_KEY,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [{ text: spokenText }],
+              },
+            ],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName: 'Aoede',
+                  },
+                },
+              },
+            },
+          }),
+        });
 
-      if (ttsCache.size >= MAX_TTS_CACHE) {
-        const oldestKey = ttsCache.keys().next().value;
-        if (oldestKey) ttsCache.delete(oldestKey);
+        if (!response.ok) {
+          if (response.status === 429) {
+            sawRateLimit = true;
+            modelCooldownUntil.set(model, Date.now() + MODEL_429_COOLDOWN_MS);
+            continue;
+          }
+          if (response.status === 404 || response.status === 503) {
+            continue;
+          }
+          break;
+        }
+
+        const json = (await response.json()) as {
+          candidates?: Array<{
+            content?: {
+              parts?: Array<{
+                inlineData?: { data?: string; mimeType?: string };
+              }>;
+            };
+          }>;
+        };
+        const inline = json.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (!inline?.data) {
+          continue;
+        }
+
+        const rawMime = (inline.mimeType ?? 'audio/wav').toLowerCase();
+        const wavBase64 =
+          rawMime.includes('l16') || rawMime.includes('pcm')
+            ? wrapPcm16AsWav(inline.data, rawMime)
+            : inline.data;
+
+        storeTtsCache(cacheKey, {
+          audioBase64: wavBase64,
+          mimeType: 'audio/wav',
+          model,
+        });
+
+        return {
+          audioBase64: wavBase64,
+          mimeType: 'audio/wav',
+          spokenText,
+          model,
+          quotaExhausted: false,
+        };
+      } catch {
+        continue;
+      } finally {
+        clearTimeout(timer);
       }
-      ttsCache.set(cacheKey, {
-        audioBase64: wavBase64,
-        mimeType: 'audio/wav',
-        model,
-        expiresAt: Date.now() + TTS_CACHE_TTL_MS,
-      });
-
-      return {
-        audioBase64: wavBase64,
-        mimeType: 'audio/wav',
-        spokenText,
-        model,
-      };
-    } catch {
-      continue;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
-  return { audioBase64: null, mimeType: null, spokenText, model: null };
+  // Optional high-quota backup providers (when configured in .env)
+  const azureRes = await synthesizeWithAzureSpeech(spokenText, locale);
+  if (azureRes) {
+    storeTtsCache(cacheKey, {
+      audioBase64: azureRes.audioBase64,
+      mimeType: 'audio/wav',
+      model: azureRes.model,
+    });
+    return {
+      audioBase64: azureRes.audioBase64,
+      mimeType: 'audio/wav',
+      spokenText,
+      model: azureRes.model,
+      quotaExhausted: false,
+    };
+  }
+
+  const googleRes = await synthesizeWithGoogleCloudTts(spokenText, locale);
+  if (googleRes) {
+    storeTtsCache(cacheKey, {
+      audioBase64: googleRes.audioBase64,
+      mimeType: 'audio/wav',
+      model: googleRes.model,
+    });
+    return {
+      audioBase64: googleRes.audioBase64,
+      mimeType: 'audio/wav',
+      spokenText,
+      model: googleRes.model,
+      quotaExhausted: false,
+    };
+  }
+
+  return {
+    audioBase64: null,
+    mimeType: null,
+    spokenText,
+    model: null,
+    quotaExhausted: sawRateLimit,
+  };
 }
