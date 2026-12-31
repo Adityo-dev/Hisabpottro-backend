@@ -1,0 +1,72 @@
+import type { Request, Response } from 'express';
+
+import { getBody, getParams, getQuery } from '../../common/middleware/validate';
+import { sendSuccess } from '../../common/utils/apiResponse';
+import type {
+  CreateExpenseCategoryInput,
+  CreateExpenseInput,
+  UpdateExpenseInput,
+} from './expenses.schema';
+import { expensesService } from './expenses.service';
+
+export const expensesController = {
+  async listCategories(req: Request, res: Response) {
+    const data = await expensesService.listCategories(req.auth!.shopId);
+    sendSuccess(res, data);
+  },
+
+  async createCategory(req: Request, res: Response) {
+    const input = getBody<CreateExpenseCategoryInput>(res);
+    const data = await expensesService.createCategory(
+      req.auth!.shopId,
+      req.auth!.userId,
+      input
+    );
+    sendSuccess(res, data, 201);
+  },
+
+  async list(req: Request, res: Response) {
+    const query = getQuery<{ page: number; limit: number; search?: string }>(res);
+    const { items, meta } = await expensesService.listExpenses(
+      req.auth!.shopId,
+      query.page,
+      query.limit,
+      query.search
+    );
+    sendSuccess(res, items, 200, meta);
+  },
+
+  async create(req: Request, res: Response) {
+    const input = getBody<CreateExpenseInput>(res);
+    const data = await expensesService.createExpense(
+      req.auth!.shopId,
+      req.auth!.userId,
+      input,
+      req.ip
+    );
+    sendSuccess(res, data, 201);
+  },
+
+  async update(req: Request, res: Response) {
+    const { id } = getParams<{ id: string }>(res);
+    const input = getBody<UpdateExpenseInput>(res);
+    const data = await expensesService.updateExpense(
+      req.auth!.shopId,
+      req.auth!.userId,
+      id,
+      input
+    );
+    sendSuccess(res, data);
+  },
+
+  async remove(req: Request, res: Response) {
+    const { id } = getParams<{ id: string }>(res);
+    await expensesService.deleteExpense(
+      req.auth!.shopId,
+      req.auth!.userId,
+      id,
+      req.ip
+    );
+    sendSuccess(res, { deleted: true });
+  },
+};

@@ -1,0 +1,591 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum UserRole {
+  owner
+  admin
+  manager
+  cashier
+  staff
+}
+
+enum ProductStatus {
+  active
+  archived
+}
+
+enum PaymentMethod {
+  cash
+  bkash
+  nagad
+  rocket
+  bank
+  card
+  other
+}
+
+enum PaymentStatus {
+  paid
+  partial
+  due
+}
+
+enum DocumentStatus {
+  completed
+  returned
+  partial_return
+  void
+}
+
+enum PartyType {
+  customer
+  supplier
+}
+
+enum PaymentDirection {
+  in
+  out
+}
+
+enum StockMovementType {
+  OPENING
+  PURCHASE
+  SALE
+  RETURN_IN
+  RETURN_OUT
+  ADJUSTMENT_IN
+  ADJUSTMENT_OUT
+  TRANSFER_IN
+  TRANSFER_OUT
+}
+
+enum LedgerEntryType {
+  SALE_CHARGE
+  SALE_PAYMENT
+  SALE_RETURN_CREDIT
+  KHATA_DUE
+  PURCHASE_BILL
+  PURCHASE_PAYMENT
+  PURCHASE_RETURN_DEBIT
+  DUE_COLLECTION
+  SUPPLIER_PAYMENT
+  OPENING_BALANCE
+}
+
+enum CashbookEntryType {
+  CASH_IN
+  CASH_OUT
+  OPENING
+}
+
+enum AppLocale {
+  bn
+  en
+}
+
+model Shop {
+  id           String    @id @default(uuid()) @db.Uuid
+  name         String    @db.VarChar(160)
+  businessType String    @map("business_type") @db.VarChar(120)
+  phone        String    @db.VarChar(24)
+  address      String    @db.VarChar(300)
+  currencyCode String    @default("BDT") @map("currency_code") @db.VarChar(8)
+  logoUrl      String?   @map("logo_url") @db.VarChar(500)
+  logoPublicId String?   @map("logo_public_id") @db.VarChar(255)
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+  deletedAt    DateTime? @map("deleted_at")
+
+  users             User[]
+  settings          ShopSettings?
+  categories        Category[]
+  brands            Brand[]
+  products          Product[]
+  stockMovements    StockMovement[]
+  customers         Customer[]
+  suppliers         Supplier[]
+  sales             Sale[]
+  purchases         Purchase[]
+  payments          Payment[]
+  ledgerEntries     LedgerEntry[]
+  expenseCategories ExpenseCategory[]
+  expenses          Expense[]
+  cashbookEntries   CashbookEntry[]
+  auditLogs         AuditLog[]
+
+  @@index([deletedAt])
+  @@map("shops")
+}
+
+model ShopSettings {
+  id                    String    @id @default(uuid()) @db.Uuid
+  shopId                String    @unique @map("shop_id") @db.Uuid
+  allowNegativeStock    Boolean   @default(false) @map("allow_negative_stock")
+  defaultTaxPercent     Decimal   @default(0) @map("default_tax_percent") @db.Decimal(5, 2)
+  roundToTaka           Boolean   @default(false) @map("round_to_taka")
+  receiptWidthMm        Int       @default(58) @map("receipt_width_mm")
+  voiceAssistantEnabled Boolean   @default(true) @map("voice_assistant_enabled")
+  appLocale             AppLocale @default(bn) @map("app_locale")
+  receiptLocale         AppLocale @default(bn) @map("receipt_locale")
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
+  deletedAt             DateTime? @map("deleted_at")
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@map("shop_settings")
+}
+
+model User {
+  id                String    @id @default(uuid()) @db.Uuid
+  shopId            String    @map("shop_id") @db.Uuid
+  fullName          String    @map("full_name") @db.VarChar(120)
+  phone             String    @db.VarChar(24)
+  role              UserRole  @default(staff)
+  passwordHash      String    @map("password_hash") @db.VarChar(255)
+  pinHash           String    @map("pin_hash") @db.VarChar(255)
+  isActive          Boolean   @default(true) @map("is_active")
+  tokenVersion      Int       @default(0) @map("token_version")
+  failedPinAttempts Int       @default(0) @map("failed_pin_attempts")
+  lockedUntil       DateTime? @map("locked_until")
+  lastLoginAt       DateTime? @map("last_login_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+  deletedAt         DateTime? @map("deleted_at")
+
+  shop          Shop           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  refreshTokens RefreshToken[]
+  auditLogs     AuditLog[]
+
+  @@unique([shopId, phone])
+  @@index([phone])
+  @@index([shopId, deletedAt])
+  @@map("users")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash") @db.VarChar(128)
+  familyId   String    @map("family_id") @db.Uuid
+  deviceInfo String?   @map("device_info") @db.VarChar(200)
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([familyId])
+  @@map("refresh_tokens")
+}
+
+model Category {
+  id        String    @id @default(uuid()) @db.Uuid
+  shopId    String    @map("shop_id") @db.Uuid
+  name      String    @db.VarChar(120)
+  parentId  String?   @map("parent_id") @db.Uuid
+  sortOrder Int       @default(0) @map("sort_order")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  shop     Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children Category[] @relation("CategoryTree")
+  products Product[]
+
+  @@index([shopId, deletedAt, sortOrder])
+  @@map("categories")
+}
+
+model Brand {
+  id        String    @id @default(uuid()) @db.Uuid
+  shopId    String    @map("shop_id") @db.Uuid
+  name      String    @db.VarChar(120)
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  shop     Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  products Product[]
+
+  @@index([shopId, deletedAt])
+  @@map("brands")
+}
+
+model Product {
+  id                   String        @id @default(uuid()) @db.Uuid
+  shopId               String        @map("shop_id") @db.Uuid
+  categoryId           String        @map("category_id") @db.Uuid
+  brandId              String?       @map("brand_id") @db.Uuid
+  name                 String        @db.VarChar(200)
+  sku                  String        @db.VarChar(64)
+  barcode              String?       @db.VarChar(64)
+  baseUnit             String        @map("base_unit") @db.VarChar(32)
+  packUnit             String?       @map("pack_unit") @db.VarChar(32)
+  packConversionFactor Decimal       @default(1) @map("pack_conversion_factor") @db.Decimal(12, 4)
+  purchasePricePaisa   Int           @map("purchase_price_paisa")
+  sellingPricePaisa    Int           @map("selling_price_paisa")
+  wholesalePricePaisa  Int           @map("wholesale_price_paisa")
+  minStock             Decimal       @default(0) @map("min_stock") @db.Decimal(14, 4)
+  trackExpiry          Boolean       @default(false) @map("track_expiry")
+  status               ProductStatus @default(active)
+  imageUrl             String?       @map("image_url") @db.VarChar(500)
+  imagePublicId        String?       @map("image_public_id") @db.VarChar(255)
+  createdAt            DateTime      @default(now()) @map("created_at")
+  updatedAt            DateTime      @updatedAt @map("updated_at")
+  deletedAt            DateTime?     @map("deleted_at")
+
+  shop           Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  category       Category         @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  brand          Brand?           @relation(fields: [brandId], references: [id], onDelete: SetNull)
+  variants       ProductVariant[]
+  stockMovements StockMovement[]
+  saleItems      SaleItem[]
+  purchaseItems  PurchaseItem[]
+
+  @@unique([shopId, sku])
+  @@index([shopId, deletedAt, status, name])
+  @@index([shopId, categoryId])
+  @@index([shopId, barcode])
+  @@map("products")
+}
+
+model ProductVariant {
+  id                  String    @id @default(uuid()) @db.Uuid
+  productId           String    @map("product_id") @db.Uuid
+  name                String    @db.VarChar(120)
+  sku                 String    @db.VarChar(64)
+  barcode             String?   @db.VarChar(64)
+  size                String?   @db.VarChar(64)
+  color               String?   @db.VarChar(64)
+  weight              String?   @db.VarChar(64)
+  packaging           String?   @db.VarChar(64)
+  purchasePricePaisa  Int       @map("purchase_price_paisa")
+  sellingPricePaisa   Int       @map("selling_price_paisa")
+  wholesalePricePaisa Int       @map("wholesale_price_paisa")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+  deletedAt           DateTime? @map("deleted_at")
+
+  product        Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  stockMovements StockMovement[]
+  saleItems      SaleItem[]
+  purchaseItems  PurchaseItem[]
+
+  @@index([productId, deletedAt])
+  @@map("product_variants")
+}
+
+model StockMovement {
+  id            String            @id @default(uuid()) @db.Uuid
+  shopId        String            @map("shop_id") @db.Uuid
+  productId     String            @map("product_id") @db.Uuid
+  variantId     String?           @map("variant_id") @db.Uuid
+  movementType  StockMovementType @map("movement_type")
+  quantityDelta Decimal           @map("quantity_delta") @db.Decimal(14, 4)
+  unitCostPaisa Int               @map("unit_cost_paisa")
+  batchNumber   String?           @map("batch_number") @db.VarChar(64)
+  expiryDate    DateTime?         @map("expiry_date")
+  referenceType String?           @map("reference_type") @db.VarChar(32)
+  referenceId   String?           @map("reference_id") @db.Uuid
+  note          String?           @db.VarChar(250)
+  createdBy     String            @map("created_by") @db.Uuid
+  createdAt     DateTime          @default(now()) @map("created_at")
+  updatedAt     DateTime          @updatedAt @map("updated_at")
+  deletedAt     DateTime?         @map("deleted_at")
+
+  shop    Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  product Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  variant ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+
+  @@index([shopId, productId, deletedAt])
+  @@index([shopId, createdAt])
+  @@map("stock_movements")
+}
+
+model Customer {
+  id        String    @id @default(uuid()) @db.Uuid
+  shopId    String    @map("shop_id") @db.Uuid
+  name      String    @db.VarChar(160)
+  phone     String    @db.VarChar(24)
+  address   String    @db.VarChar(300)
+  notes     String?   @db.VarChar(500)
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  shop  Shop   @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  sales Sale[]
+
+  @@index([shopId, deletedAt, name])
+  @@index([shopId, phone])
+  @@map("customers")
+}
+
+model Supplier {
+  id          String    @id @default(uuid()) @db.Uuid
+  shopId      String    @map("shop_id") @db.Uuid
+  name        String    @db.VarChar(160)
+  companyName String    @map("company_name") @db.VarChar(160)
+  phone       String    @db.VarChar(24)
+  address     String    @db.VarChar(300)
+  notes       String?   @db.VarChar(500)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  deletedAt   DateTime? @map("deleted_at")
+
+  shop      Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  purchases Purchase[]
+
+  @@index([shopId, deletedAt, companyName])
+  @@index([shopId, phone])
+  @@map("suppliers")
+}
+
+model Sale {
+  id              String         @id @default(uuid()) @db.Uuid
+  shopId          String         @map("shop_id") @db.Uuid
+  invoiceNo       String         @map("invoice_no") @db.VarChar(40)
+  customerId      String?        @map("customer_id") @db.Uuid
+  subtotalPaisa   Int            @map("subtotal_paisa")
+  discountPaisa   Int            @map("discount_paisa")
+  taxPaisa        Int            @map("tax_paisa")
+  roundOffPaisa   Int            @default(0) @map("round_off_paisa")
+  grandTotalPaisa Int            @map("grand_total_paisa")
+  paidPaisa       Int            @map("paid_paisa")
+  paymentStatus   PaymentStatus  @map("payment_status")
+  status          DocumentStatus @default(completed)
+  note            String?        @db.VarChar(300)
+  soldBy          String         @map("sold_by") @db.Uuid
+  soldAt          DateTime       @default(now()) @map("sold_at")
+  createdAt       DateTime       @default(now()) @map("created_at")
+  updatedAt       DateTime       @updatedAt @map("updated_at")
+  deletedAt       DateTime?      @map("deleted_at")
+
+  shop     Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  customer Customer?  @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  items    SaleItem[]
+
+  @@unique([shopId, invoiceNo])
+  @@index([shopId, deletedAt, soldAt])
+  @@index([shopId, customerId])
+  @@map("sales")
+}
+
+model SaleItem {
+  id               String    @id @default(uuid()) @db.Uuid
+  saleId           String    @map("sale_id") @db.Uuid
+  productId        String    @map("product_id") @db.Uuid
+  variantId        String?   @map("variant_id") @db.Uuid
+  productName      String    @map("product_name") @db.VarChar(200)
+  unitName         String    @map("unit_name") @db.VarChar(32)
+  baseQuantity     Decimal   @map("base_quantity") @db.Decimal(14, 4)
+  displayQuantity  Decimal   @map("display_quantity") @db.Decimal(14, 4)
+  conversionFactor Decimal   @default(1) @map("conversion_factor") @db.Decimal(12, 4)
+  unitPricePaisa   Int       @map("unit_price_paisa")
+  costPricePaisa   Int       @map("cost_price_paisa")
+  discountPaisa    Int       @default(0) @map("discount_paisa")
+  netTotalPaisa    Int       @map("net_total_paisa")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  deletedAt        DateTime? @map("deleted_at")
+
+  sale    Sale            @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  product Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  variant ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+
+  @@index([saleId])
+  @@index([productId])
+  @@map("sale_items")
+}
+
+model Purchase {
+  id              String         @id @default(uuid()) @db.Uuid
+  shopId          String         @map("shop_id") @db.Uuid
+  invoiceNo       String         @map("invoice_no") @db.VarChar(40)
+  supplierId      String         @map("supplier_id") @db.Uuid
+  subtotalPaisa   Int            @map("subtotal_paisa")
+  discountPaisa   Int            @map("discount_paisa")
+  taxPaisa        Int            @default(0) @map("tax_paisa")
+  grandTotalPaisa Int            @map("grand_total_paisa")
+  paidPaisa       Int            @map("paid_paisa")
+  paymentStatus   PaymentStatus  @map("payment_status")
+  status          DocumentStatus @default(completed)
+  note            String?        @db.VarChar(300)
+  purchasedBy     String         @map("purchased_by") @db.Uuid
+  purchasedAt     DateTime       @default(now()) @map("purchased_at")
+  createdAt       DateTime       @default(now()) @map("created_at")
+  updatedAt       DateTime       @updatedAt @map("updated_at")
+  deletedAt       DateTime?      @map("deleted_at")
+
+  shop     Shop           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  supplier Supplier       @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  items    PurchaseItem[]
+
+  @@unique([shopId, invoiceNo])
+  @@index([shopId, deletedAt, purchasedAt])
+  @@index([shopId, supplierId])
+  @@map("purchases")
+}
+
+model PurchaseItem {
+  id               String    @id @default(uuid()) @db.Uuid
+  purchaseId       String    @map("purchase_id") @db.Uuid
+  productId        String    @map("product_id") @db.Uuid
+  variantId        String?   @map("variant_id") @db.Uuid
+  productName      String    @map("product_name") @db.VarChar(200)
+  unitName         String    @map("unit_name") @db.VarChar(32)
+  baseQuantity     Decimal   @map("base_quantity") @db.Decimal(14, 4)
+  displayQuantity  Decimal   @map("display_quantity") @db.Decimal(14, 4)
+  conversionFactor Decimal   @default(1) @map("conversion_factor") @db.Decimal(12, 4)
+  unitCostPaisa    Int       @map("unit_cost_paisa")
+  discountPaisa    Int       @default(0) @map("discount_paisa")
+  netTotalPaisa    Int       @map("net_total_paisa")
+  batchNumber      String?   @map("batch_number") @db.VarChar(64)
+  expiryDate       DateTime? @map("expiry_date")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  deletedAt        DateTime? @map("deleted_at")
+
+  purchase Purchase        @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  product  Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  variant  ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+
+  @@index([purchaseId])
+  @@index([productId])
+  @@map("purchase_items")
+}
+
+model Payment {
+  id            String           @id @default(uuid()) @db.Uuid
+  shopId        String           @map("shop_id") @db.Uuid
+  partyType     PartyType?       @map("party_type")
+  partyId       String?          @map("party_id") @db.Uuid
+  referenceType String           @map("reference_type") @db.VarChar(32)
+  referenceId   String           @map("reference_id") @db.Uuid
+  direction     PaymentDirection
+  method        PaymentMethod
+  amountPaisa   Int              @map("amount_paisa")
+  note          String?          @db.VarChar(300)
+  paidAt        DateTime         @default(now()) @map("paid_at")
+  recordedBy    String           @map("recorded_by") @db.Uuid
+  createdAt     DateTime         @default(now()) @map("created_at")
+  updatedAt     DateTime         @updatedAt @map("updated_at")
+  deletedAt     DateTime?        @map("deleted_at")
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@index([shopId, deletedAt, paidAt])
+  @@index([shopId, partyType, partyId])
+  @@map("payments")
+}
+
+model LedgerEntry {
+  id            String          @id @default(uuid()) @db.Uuid
+  shopId        String          @map("shop_id") @db.Uuid
+  partyType     PartyType       @map("party_type")
+  partyId       String          @map("party_id") @db.Uuid
+  entryType     LedgerEntryType @map("entry_type")
+  debitPaisa    Int             @map("debit_paisa")
+  creditPaisa   Int             @map("credit_paisa")
+  referenceType String          @map("reference_type") @db.VarChar(32)
+  referenceId   String          @map("reference_id") @db.Uuid
+  note          String?         @db.VarChar(300)
+  entryDate     DateTime        @default(now()) @map("entry_date")
+  createdAt     DateTime        @default(now()) @map("created_at")
+  updatedAt     DateTime        @updatedAt @map("updated_at")
+  deletedAt     DateTime?       @map("deleted_at")
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@index([shopId, partyType, partyId, deletedAt])
+  @@index([shopId, entryDate])
+  @@map("ledger_entries")
+}
+
+model ExpenseCategory {
+  id        String    @id @default(uuid()) @db.Uuid
+  shopId    String    @map("shop_id") @db.Uuid
+  name      String    @db.VarChar(120)
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  shop     Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  expenses Expense[]
+
+  @@index([shopId, deletedAt])
+  @@map("expense_categories")
+}
+
+model Expense {
+  id            String        @id @default(uuid()) @db.Uuid
+  shopId        String        @map("shop_id") @db.Uuid
+  categoryId    String        @map("category_id") @db.Uuid
+  title         String        @db.VarChar(180)
+  amountPaisa   Int           @map("amount_paisa")
+  paymentMethod PaymentMethod @map("payment_method")
+  note          String?       @db.VarChar(300)
+  spentAt       DateTime      @default(now()) @map("spent_at")
+  recordedBy    String        @map("recorded_by") @db.Uuid
+  createdAt     DateTime      @default(now()) @map("created_at")
+  updatedAt     DateTime      @updatedAt @map("updated_at")
+  deletedAt     DateTime?     @map("deleted_at")
+
+  shop     Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  category ExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  @@index([shopId, deletedAt, spentAt])
+  @@index([shopId, categoryId])
+  @@map("expenses")
+}
+
+model CashbookEntry {
+  id            String            @id @default(uuid()) @db.Uuid
+  shopId        String            @map("shop_id") @db.Uuid
+  entryType     CashbookEntryType @map("entry_type")
+  paymentMethod PaymentMethod     @map("payment_method")
+  amountPaisa   Int               @map("amount_paisa")
+  categoryLabel String            @map("category_label") @db.VarChar(100)
+  referenceType String?           @map("reference_type") @db.VarChar(32)
+  referenceId   String?           @map("reference_id") @db.Uuid
+  note          String?           @db.VarChar(300)
+  entryAt       DateTime          @default(now()) @map("entry_at")
+  recordedBy    String            @map("recorded_by") @db.Uuid
+  createdAt     DateTime          @default(now()) @map("created_at")
+  updatedAt     DateTime          @updatedAt @map("updated_at")
+  deletedAt     DateTime?         @map("deleted_at")
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@index([shopId, deletedAt, entryAt])
+  @@index([shopId, paymentMethod])
+  @@map("cashbook_entries")
+}
+
+model AuditLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  shopId      String   @map("shop_id") @db.Uuid
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  action      String   @db.VarChar(80)
+  entityType  String   @map("entity_type") @db.VarChar(60)
+  entityId    String?  @map("entity_id") @db.Uuid
+  metadata    Json?
+  ipAddress   String?  @map("ip_address") @db.VarChar(64)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  shop  Shop  @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  actor User? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([shopId, createdAt])
+  @@map("audit_logs")
+}
