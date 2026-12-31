@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { getBody, getParams, getQuery } from '../../common/middleware/validate';
 import { sendSuccess } from '../../common/utils/apiResponse';
 import type {
+  BulkArchiveInput,
   BulkPriceUpdateInput,
   CreateBrandInput,
   CreateCategoryInput,
@@ -10,6 +11,8 @@ import type {
   CreateVariantInput,
   CsvImportInput,
   ProductQueryInput,
+  UpdateBrandInput,
+  UpdateCategoryInput,
   UpdateProductInput,
 } from './products.schema';
 import { productsService } from './products.service';
@@ -28,6 +31,18 @@ export const productsController = {
       input
     );
     sendSuccess(res, data, 201);
+  },
+
+  async updateCategory(req: Request, res: Response) {
+    const { id } = getParams<{ id: string }>(res);
+    const input = getBody<UpdateCategoryInput>(res);
+    const data = await productsService.updateCategory(
+      req.auth!.shopId,
+      req.auth!.userId,
+      id,
+      input
+    );
+    sendSuccess(res, data);
   },
 
   async deleteCategory(req: Request, res: Response) {
@@ -49,6 +64,24 @@ export const productsController = {
       input
     );
     sendSuccess(res, data, 201);
+  },
+
+  async updateBrand(req: Request, res: Response) {
+    const { id } = getParams<{ id: string }>(res);
+    const input = getBody<UpdateBrandInput>(res);
+    const data = await productsService.updateBrand(
+      req.auth!.shopId,
+      req.auth!.userId,
+      id,
+      input
+    );
+    sendSuccess(res, data);
+  },
+
+  async deleteBrand(req: Request, res: Response) {
+    const { id } = getParams<{ id: string }>(res);
+    await productsService.deleteBrand(req.auth!.shopId, req.auth!.userId, id);
+    sendSuccess(res, { deleted: true });
   },
 
   async listProducts(req: Request, res: Response) {
@@ -113,9 +146,25 @@ export const productsController = {
     sendSuccess(res, data, 201);
   },
 
+  async deleteVariant(req: Request, res: Response) {
+    const { id } = getParams<{ id: string }>(res);
+    await productsService.deleteVariant(req.auth!.shopId, req.auth!.userId, id);
+    sendSuccess(res, { deleted: true });
+  },
+
   async bulkUpdatePrice(req: Request, res: Response) {
     const input = getBody<BulkPriceUpdateInput>(res);
     const data = await productsService.bulkUpdatePrice(
+      req.auth!.shopId,
+      req.auth!.userId,
+      input
+    );
+    sendSuccess(res, data);
+  },
+
+  async bulkArchive(req: Request, res: Response) {
+    const input = getBody<BulkArchiveInput>(res);
+    const data = await productsService.bulkArchive(
       req.auth!.shopId,
       req.auth!.userId,
       input

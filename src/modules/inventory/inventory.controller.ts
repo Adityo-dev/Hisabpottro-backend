@@ -5,6 +5,7 @@ import { sendSuccess } from '../../common/utils/apiResponse';
 import type {
   StockAdjustmentInput,
   StockMovementQueryInput,
+  StockTransferInput,
 } from './inventory.schema';
 import { inventoryService } from './inventory.service';
 
@@ -26,6 +27,17 @@ export const inventoryController = {
   async adjust(req: Request, res: Response) {
     const input = getBody<StockAdjustmentInput>(res);
     const data = await inventoryService.adjustStock(
+      req.auth!.shopId,
+      req.auth!.userId,
+      input,
+      req.ip
+    );
+    sendSuccess(res, data, 201);
+  },
+
+  async transfer(req: Request, res: Response) {
+    const input = getBody<StockTransferInput>(res);
+    const data = await inventoryService.transferStock(
       req.auth!.shopId,
       req.auth!.userId,
       input,

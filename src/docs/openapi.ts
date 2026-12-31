@@ -18,6 +18,7 @@ import {
 import {
   stockAdjustmentSchema,
   stockMovementQuerySchema,
+  stockTransferSchema,
 } from '../modules/inventory/inventory.schema';
 import {
   deleteAssetSchema,
@@ -32,6 +33,7 @@ import {
   updateSupplierSchema,
 } from '../modules/parties/parties.schema';
 import {
+  bulkArchiveSchema,
   bulkPriceUpdateSchema,
   createBrandSchema,
   createCategorySchema,
@@ -39,6 +41,8 @@ import {
   createVariantSchema,
   csvImportSchema,
   productQuerySchema,
+  updateBrandSchema,
+  updateCategorySchema,
   updateProductSchema,
 } from '../modules/products/products.schema';
 import { createPurchaseSchema } from '../modules/purchases/purchases.schema';
@@ -383,6 +387,14 @@ export function buildOpenApiSpec(port: number): JsonRecord {
         },
       },
       '/api/v1/products/categories/{id}': {
+        patch: {
+          tags: ['Products'],
+          summary: 'ক্যাটাগরি আপডেট',
+          security: authSecurity,
+          parameters: [uuidIdParam],
+          requestBody: jsonBody(updateCategorySchema),
+          responses: okResponses(),
+        },
         delete: {
           tags: ['Products'],
           summary: 'ক্যাটাগরি ডিলিট',
@@ -404,6 +416,23 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           security: authSecurity,
           requestBody: jsonBody(createBrandSchema),
           responses: okResponses(true),
+        },
+      },
+      '/api/v1/products/brands/{id}': {
+        patch: {
+          tags: ['Products'],
+          summary: 'ব্র্যান্ড আপডেট',
+          security: authSecurity,
+          parameters: [uuidIdParam],
+          requestBody: jsonBody(updateBrandSchema),
+          responses: okResponses(),
+        },
+        delete: {
+          tags: ['Products'],
+          summary: 'ব্র্যান্ড ডিলিট',
+          security: authSecurity,
+          parameters: [uuidIdParam],
+          responses: okResponses(),
         },
       },
       '/api/v1/products': {
@@ -428,6 +457,24 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           summary: 'একাধিক পণ্যের দাম একসাথে আপডেট',
           security: authSecurity,
           requestBody: jsonBody(bulkPriceUpdateSchema),
+          responses: okResponses(),
+        },
+      },
+      '/api/v1/products/bulk-archive': {
+        post: {
+          tags: ['Products'],
+          summary: 'একাধিক পণ্য একসাথে আর্কাইভ বা সক্রিয় করা',
+          security: authSecurity,
+          requestBody: jsonBody(bulkArchiveSchema),
+          responses: okResponses(),
+        },
+      },
+      '/api/v1/products/variants/{id}': {
+        delete: {
+          tags: ['Products'],
+          summary: 'পণ্যের ভ্যারিয়েন্ট ডিলিট',
+          security: authSecurity,
+          parameters: [uuidIdParam],
           responses: okResponses(),
         },
       },
@@ -497,6 +544,15 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           summary: 'ম্যানুয়াল স্টক সমন্বয় (যোগ/বিয়োগ)',
           security: authSecurity,
           requestBody: jsonBody(stockAdjustmentSchema),
+          responses: okResponses(true),
+        },
+      },
+      '/api/v1/inventory/transfers': {
+        post: {
+          tags: ['Inventory'],
+          summary: 'অভ্যন্তরীণ গুদাম/কাউন্টার স্টক ট্রান্সফার',
+          security: authSecurity,
+          requestBody: jsonBody(stockTransferSchema),
           responses: okResponses(true),
         },
       },

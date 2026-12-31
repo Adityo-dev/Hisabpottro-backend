@@ -12,7 +12,20 @@ export const productQuerySchema = paginationQuerySchema.extend({
   categoryId: z.string().uuid().optional(),
   brandId: z.string().uuid().optional(),
   status: z.enum(['active', 'archived']).optional(),
-  stockFilter: z.enum(['all', 'in_stock', 'low_stock', 'out_of_stock']).default('all'),
+  stockFilter: z
+    .enum([
+      'all',
+      'in_stock',
+      'low_stock',
+      'out_of_stock',
+      'low',
+      'out',
+      'archived',
+    ])
+    .default('all'),
+  sort: z
+    .enum(['name_asc', 'price_asc', 'price_desc', 'stock_asc', 'newest'])
+    .default('name_asc'),
 });
 
 export const createCategorySchema = z
@@ -23,11 +36,15 @@ export const createCategorySchema = z
   })
   .strict();
 
+export const updateCategorySchema = createCategorySchema.partial().strict();
+
 export const createBrandSchema = z
   .object({
     name: z.string().trim().min(1).max(120),
   })
   .strict();
+
+export const updateBrandSchema = createBrandSchema.strict();
 
 export const createProductSchema = z
   .object({
@@ -51,6 +68,8 @@ export const createProductSchema = z
     minStock: z.number().min(0).max(1_000_000).default(0),
     trackExpiry: z.boolean().default(false),
     openingStock: z.number().min(0).max(1_000_000).default(0),
+    batchNumber: z.string().trim().max(64).nullable().optional(),
+    expiryDate: z.string().trim().max(40).nullable().optional(),
     imageUrl: z
       .string()
       .url()
@@ -65,7 +84,7 @@ export const createProductSchema = z
   .strict();
 
 export const updateProductSchema = createProductSchema
-  .omit({ openingStock: true })
+  .omit({ openingStock: true, batchNumber: true, expiryDate: true })
   .partial()
   .extend({
     status: z.enum(['active', 'archived']).optional(),
@@ -90,8 +109,23 @@ export const createVariantSchema = z
 export const bulkPriceUpdateSchema = z
   .object({
     productIds: z.array(z.string().uuid()).min(1).max(200),
+    targetField: z
+      .enum([
+        'selling_and_wholesale',
+        'selling_price_paisa',
+        'wholesale_price_paisa',
+        'purchase_price_paisa',
+      ])
+      .default('selling_and_wholesale'),
     mode: z.enum(['percent', 'fixed_paisa']),
     delta: z.number().min(-90).max(2_000_000_000),
+  })
+  .strict();
+
+export const bulkArchiveSchema = z
+  .object({
+    productIds: z.array(z.string().uuid()).min(1).max(200),
+    archived: z.boolean().default(true),
   })
   .strict();
 
@@ -110,6 +144,7 @@ export const csvImportSchema = z
           sellingPricePaisa: nonNegativePaisaSchema,
           wholesalePricePaisa: nonNegativePaisaSchema.optional(),
           openingStock: positiveQuantitySchema.or(z.literal(0)).default(0),
+          minStock: z.number().min(0).max(1_000_000).default(0),
         })
       )
       .min(1)
@@ -119,9 +154,12 @@ export const csvImportSchema = z
 
 export type ProductQueryInput = z.infer<typeof productQuerySchema>;
 export type CreateCategoryInput = z.infer<typeof createCategorySchema>;
+export type UpdateCategoryInput = z.infer<typeof updateCategorySchema>;
 export type CreateBrandInput = z.infer<typeof createBrandSchema>;
+export type UpdateBrandInput = z.infer<typeof updateBrandSchema>;
 export type CreateProductInput = z.infer<typeof createProductSchema>;
 export type UpdateProductInput = z.infer<typeof updateProductSchema>;
 export type CreateVariantInput = z.infer<typeof createVariantSchema>;
 export type BulkPriceUpdateInput = z.infer<typeof bulkPriceUpdateSchema>;
+export type BulkArchiveInput = z.infer<typeof bulkArchiveSchema>;
 export type CsvImportInput = z.infer<typeof csvImportSchema>;

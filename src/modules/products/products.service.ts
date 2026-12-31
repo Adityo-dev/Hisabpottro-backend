@@ -8,6 +8,7 @@ import { destroyCloudinaryAsset } from '../../config/cloudinary';
 import { env } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import type {
+  BulkArchiveInput,
   BulkPriceUpdateInput,
   CreateBrandInput,
   CreateCategoryInput,
@@ -15,6 +16,8 @@ import type {
   CreateVariantInput,
   CsvImportInput,
   ProductQueryInput,
+  UpdateBrandInput,
+  UpdateCategoryInput,
   UpdateProductInput,
 } from './products.schema';
 
@@ -39,12 +42,58 @@ async function getProductStockMap(
   return stockMap;
 }
 
+function parseOptionalExpiryDate(raw?: string | null): Date | null {
+  if (!raw || !raw.trim()) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? `${trimmed}T00:00:00.000Z`
+    : trimmed;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function applyPriceDelta(
+  currentPaisa: number,
+  mode: 'percent' | 'fixed_paisa',
+  delta: number
+): number {
+  if (mode === 'percent') {
+    return Math.max(
+      0,
+      roundToPaisa(new Decimal(currentPaisa).mul(1 + delta / 100))
+    );
+  }
+  return Math.max(0, currentPaisa + Math.round(delta));
+}
+
 export const productsService = {
   async listCategories(shopId: string) {
-    return prisma.category.findMany({
+    const categories = await prisma.category.findMany({
       where: { shopId, deletedAt: null },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+      include: {
+        parent: { select: { name: true } },
+        _count: {
+          select: {
+            products: { where: { deletedAt: null } },
+          },
+        },
+      },
     });
+    return categories.map((cat) => ({
+      id: cat.id,
+      shopId: cat.shopId,
+      name: cat.name,
+      parentId: cat.parentId,
+      parentName: cat.parent?.name ?? null,
+      sortOrder: cat.sortOrder,
+      productCount: cat._count.products,
+      createdAt: cat.createdAt,
+      updatedAt: cat.updatedAt,
+      deletedAt: cat.deletedAt,
+    }));
   },
 
   async createCategory(
@@ -68,7 +117,35 @@ export const productsService = {
         entityType: 'category',
         entityId: cat.id,
       });
-      return cat;
+      return { ...cat, parentName: null, productCount: 0 };
+    });
+  },
+
+  async updateCategory(
+    shopId: string,
+    actorUserId: string,
+    id: string,
+    input: UpdateCategoryInput
+  ) {
+    const existing = await prisma.category.findFirst({
+      where: { id, shopId, deletedAt: null },
+    });
+    if (!existing) {
+      throw AppError.notFound('ক্যাটাগরি পাওয়া যায়নি');
+    }
+    return prisma.$transaction(async (tx) => {
+      const updated = await tx.category.update({
+        where: { id },
+        data: input,
+      });
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'CATEGORY_UPDATED',
+        entityType: 'category',
+        entityId: id,
+      });
+      return updated;
     });
   },
 
@@ -101,10 +178,26 @@ export const productsService = {
   },
 
   async listBrands(shopId: string) {
-    return prisma.brand.findMany({
+    const brands = await prisma.brand.findMany({
       where: { shopId, deletedAt: null },
       orderBy: { name: 'asc' },
+      include: {
+        _count: {
+          select: {
+            products: { where: { deletedAt: null } },
+          },
+        },
+      },
     });
+    return brands.map((b) => ({
+      id: b.id,
+      shopId: b.shopId,
+      name: b.name,
+      productCount: b._count.products,
+      createdAt: b.createdAt,
+      updatedAt: b.updatedAt,
+      deletedAt: b.deletedAt,
+    }));
   },
 
   async createBrand(shopId: string, actorUserId: string, input: CreateBrandInput) {
@@ -119,17 +212,78 @@ export const productsService = {
         entityType: 'brand',
         entityId: brand.id,
       });
-      return brand;
+      return { ...brand, productCount: 0 };
+    });
+  },
+
+  async updateBrand(
+    shopId: string,
+    actorUserId: string,
+    id: string,
+    input: UpdateBrandInput
+  ) {
+    const existing = await prisma.brand.findFirst({
+      where: { id, shopId, deletedAt: null },
+    });
+    if (!existing) {
+      throw AppError.notFound('ব্র্যান্ড পাওয়া যায়নি');
+    }
+    return prisma.$transaction(async (tx) => {
+      const updated = await tx.brand.update({
+        where: { id },
+        data: { name: input.name },
+      });
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'BRAND_UPDATED',
+        entityType: 'brand',
+        entityId: id,
+      });
+      return updated;
+    });
+  },
+
+  async deleteBrand(shopId: string, actorUserId: string, id: string) {
+    const existing = await prisma.brand.findFirst({
+      where: { id, shopId, deletedAt: null },
+    });
+    if (!existing) {
+      throw AppError.notFound('ব্র্যান্ড পাওয়া যায়নি');
+    }
+    const usedCount = await prisma.product.count({
+      where: { shopId, brandId: id, deletedAt: null },
+    });
+    if (usedCount > 0) {
+      throw AppError.conflict('এই ব্র্যান্ডে সক্রিয় পণ্য রয়েছে — তাই মোছা যাবে না');
+    }
+    await prisma.$transaction(async (tx) => {
+      await tx.brand.update({
+        where: { id },
+        data: { deletedAt: new Date() },
+      });
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'BRAND_DELETED',
+        entityType: 'brand',
+        entityId: id,
+      });
     });
   },
 
   async listProducts(shopId: string, query: ProductQueryInput) {
+    const effectiveStatus =
+      query.stockFilter === 'archived'
+        ? 'archived'
+        : (query.status ?? 'active');
+
     const where = {
       shopId,
       deletedAt: null,
       ...(query.categoryId ? { categoryId: query.categoryId } : {}),
       ...(query.brandId ? { brandId: query.brandId } : {}),
-      ...(query.status ? { status: query.status } : {}),
+      status: effectiveStatus,
       ...(query.search
         ? {
             OR: [
@@ -147,6 +301,11 @@ export const productsService = {
       include: {
         category: { select: { id: true, name: true } },
         brand: { select: { id: true, name: true } },
+        _count: {
+          select: {
+            variants: { where: { deletedAt: null } },
+          },
+        },
       },
     });
 
@@ -163,15 +322,37 @@ export const productsService = {
           packConversionFactor: Number(p.packConversionFactor),
           minStock: Number(p.minStock),
           currentStock,
+          variantCount: p._count.variants,
         };
       })
       .filter((p) => {
-        if (query.stockFilter === 'out_of_stock') return p.currentStock <= 0;
-        if (query.stockFilter === 'low_stock')
+        if (query.stockFilter === 'out_of_stock' || query.stockFilter === 'out') {
+          return p.currentStock <= 0;
+        }
+        if (query.stockFilter === 'low_stock' || query.stockFilter === 'low') {
           return p.currentStock > 0 && p.currentStock <= p.minStock;
-        if (query.stockFilter === 'in_stock') return p.currentStock > p.minStock;
+        }
+        if (query.stockFilter === 'in_stock') {
+          return p.currentStock > p.minStock;
+        }
         return true;
       });
+
+    enriched.sort((a, b) => {
+      switch (query.sort) {
+        case 'price_asc':
+          return a.sellingPricePaisa - b.sellingPricePaisa || a.name.localeCompare(b.name, 'bn');
+        case 'price_desc':
+          return b.sellingPricePaisa - a.sellingPricePaisa || a.name.localeCompare(b.name, 'bn');
+        case 'stock_asc':
+          return a.currentStock - b.currentStock || a.name.localeCompare(b.name, 'bn');
+        case 'newest':
+          return b.createdAt.getTime() - a.createdAt.getTime() || a.name.localeCompare(b.name, 'bn');
+        case 'name_asc':
+        default:
+          return a.name.localeCompare(b.name, 'bn');
+      }
+    });
 
     const start = (query.page - 1) * query.limit;
     const paged = enriched.slice(start, start + query.limit);
@@ -195,12 +376,25 @@ export const productsService = {
       throw AppError.notFound('পণ্য পাওয়া যায়নি');
     }
 
-    const stockMap = await getProductStockMap(shopId, [product.id]);
+    const [stockMap, recentMovements] = await Promise.all([
+      getProductStockMap(shopId, [product.id]),
+      prisma.stockMovement.findMany({
+        where: { shopId, productId: product.id, deletedAt: null },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      }),
+    ]);
+
     return {
       ...product,
       packConversionFactor: Number(product.packConversionFactor),
       minStock: Number(product.minStock),
       currentStock: stockMap.get(product.id) ?? 0,
+      variantCount: product.variants.length,
+      recentMovements: recentMovements.map((m) => ({
+        ...m,
+        quantityDelta: Number(m.quantityDelta),
+      })),
     };
   },
 
@@ -233,6 +427,14 @@ export const productsService = {
       throw AppError.forbidden();
     }
 
+    const existingSku = await prisma.product.findFirst({
+      where: { shopId, sku: input.sku },
+      select: { id: true },
+    });
+    if (existingSku) {
+      throw AppError.conflict('এই SKU কোডে ইতিমধ্যে একটি পণ্য রয়েছে');
+    }
+
     return prisma.$transaction(async (tx) => {
       const product = await tx.product.create({
         data: {
@@ -263,6 +465,8 @@ export const productsService = {
             movementType: 'OPENING',
             quantityDelta: input.openingStock,
             unitCostPaisa: input.purchasePricePaisa,
+            batchNumber: input.batchNumber ?? null,
+            expiryDate: parseOptionalExpiryDate(input.expiryDate),
             referenceType: 'opening',
             referenceId: product.id,
             note: 'প্রারম্ভিক স্টক',
@@ -401,6 +605,33 @@ export const productsService = {
     });
   },
 
+  async deleteVariant(shopId: string, actorUserId: string, variantId: string) {
+    const existing = await prisma.productVariant.findFirst({
+      where: {
+        id: variantId,
+        deletedAt: null,
+        product: { shopId, deletedAt: null },
+      },
+    });
+    if (!existing) {
+      throw AppError.notFound('ভ্যারিয়েন্ট পাওয়া যায়নি');
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.productVariant.update({
+        where: { id: variantId },
+        data: { deletedAt: new Date() },
+      });
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'PRODUCT_VARIANT_DELETED',
+        entityType: 'product_variant',
+        entityId: variantId,
+      });
+    });
+  },
+
   async bulkUpdatePrice(
     shopId: string,
     actorUserId: string,
@@ -415,32 +646,43 @@ export const productsService = {
 
     await prisma.$transaction(async (tx) => {
       for (const product of products) {
-        const nextSelling =
-          input.mode === 'percent'
-            ? Math.max(
-                0,
-                roundToPaisa(
-                  new Decimal(product.sellingPricePaisa).mul(1 + input.delta / 100)
-                )
-              )
-            : Math.max(0, product.sellingPricePaisa + Math.round(input.delta));
+        const updateData: {
+          sellingPricePaisa?: number;
+          wholesalePricePaisa?: number;
+          purchasePricePaisa?: number;
+        } = {};
 
-        const nextWholesale =
-          input.mode === 'percent'
-            ? Math.max(
-                0,
-                roundToPaisa(
-                  new Decimal(product.wholesalePricePaisa).mul(1 + input.delta / 100)
-                )
-              )
-            : Math.max(0, product.wholesalePricePaisa + Math.round(input.delta));
+        if (
+          input.targetField === 'selling_and_wholesale' ||
+          input.targetField === 'selling_price_paisa'
+        ) {
+          updateData.sellingPricePaisa = applyPriceDelta(
+            product.sellingPricePaisa,
+            input.mode,
+            input.delta
+          );
+        }
+        if (
+          input.targetField === 'selling_and_wholesale' ||
+          input.targetField === 'wholesale_price_paisa'
+        ) {
+          updateData.wholesalePricePaisa = applyPriceDelta(
+            product.wholesalePricePaisa,
+            input.mode,
+            input.delta
+          );
+        }
+        if (input.targetField === 'purchase_price_paisa') {
+          updateData.purchasePricePaisa = applyPriceDelta(
+            product.purchasePricePaisa,
+            input.mode,
+            input.delta
+          );
+        }
 
         await tx.product.update({
           where: { id: product.id },
-          data: {
-            sellingPricePaisa: nextSelling,
-            wholesalePricePaisa: nextWholesale,
-          },
+          data: updateData,
         });
       }
 
@@ -449,11 +691,39 @@ export const productsService = {
         actorUserId,
         action: 'BULK_PRICE_UPDATED',
         entityType: 'product',
-        metadata: { count: products.length, mode: input.mode, delta: input.delta },
+        metadata: {
+          count: products.length,
+          targetField: input.targetField,
+          mode: input.mode,
+          delta: input.delta,
+        },
       });
     });
 
     return { updatedCount: products.length };
+  },
+
+  async bulkArchive(
+    shopId: string,
+    actorUserId: string,
+    input: BulkArchiveInput
+  ) {
+    const nextStatus = input.archived ? 'archived' : 'active';
+    const result = await prisma.$transaction(async (tx) => {
+      const updated = await tx.product.updateMany({
+        where: { shopId, id: { in: input.productIds }, deletedAt: null },
+        data: { status: nextStatus },
+      });
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'BULK_ARCHIVE_UPDATED',
+        entityType: 'product',
+        metadata: { count: updated.count, archived: input.archived },
+      });
+      return updated;
+    });
+    return { updatedCount: result.count };
   },
 
   async importCsvRows(
@@ -514,6 +784,7 @@ export const productsService = {
             purchasePricePaisa: row.purchasePricePaisa,
             sellingPricePaisa: row.sellingPricePaisa,
             wholesalePricePaisa: row.wholesalePricePaisa ?? row.sellingPricePaisa,
+            minStock: row.minStock,
           },
         });
 

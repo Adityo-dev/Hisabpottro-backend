@@ -7,6 +7,7 @@ import { inventoryController } from './inventory.controller';
 import {
   stockAdjustmentSchema,
   stockMovementQuerySchema,
+  stockTransferSchema,
 } from './inventory.schema';
 
 const router = Router();
@@ -23,6 +24,12 @@ router.post(
   requirePermission('inventory.adjust'),
   validateBody(stockAdjustmentSchema),
   inventoryController.adjust
+);
+router.post(
+  '/transfers',
+  requirePermission('inventory.adjust'),
+  validateBody(stockTransferSchema),
+  inventoryController.transfer
 );
 
 export const inventoryRouter = router;

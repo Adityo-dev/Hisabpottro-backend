@@ -10,6 +10,7 @@ import {
 import { uuidParamSchema } from '../../common/utils/digits';
 import { productsController } from './products.controller';
 import {
+  bulkArchiveSchema,
   bulkPriceUpdateSchema,
   createBrandSchema,
   createCategorySchema,
@@ -17,6 +18,8 @@ import {
   createVariantSchema,
   csvImportSchema,
   productQuerySchema,
+  updateBrandSchema,
+  updateCategorySchema,
   updateProductSchema,
 } from './products.schema';
 
@@ -29,6 +32,13 @@ router.post(
   requirePermission('products.manage'),
   validateBody(createCategorySchema),
   productsController.createCategory
+);
+router.patch(
+  '/categories/:id',
+  requirePermission('products.manage'),
+  validateParams(uuidParamSchema),
+  validateBody(updateCategorySchema),
+  productsController.updateCategory
 );
 router.delete(
   '/categories/:id',
@@ -43,6 +53,19 @@ router.post(
   requirePermission('products.manage'),
   validateBody(createBrandSchema),
   productsController.createBrand
+);
+router.patch(
+  '/brands/:id',
+  requirePermission('products.manage'),
+  validateParams(uuidParamSchema),
+  validateBody(updateBrandSchema),
+  productsController.updateBrand
+);
+router.delete(
+  '/brands/:id',
+  requirePermission('products.manage'),
+  validateParams(uuidParamSchema),
+  productsController.deleteBrand
 );
 
 router.get('/', validateQuery(productQuerySchema), productsController.listProducts);
@@ -59,10 +82,23 @@ router.post(
   productsController.bulkUpdatePrice
 );
 router.post(
+  '/bulk-archive',
+  requirePermission('products.manage'),
+  validateBody(bulkArchiveSchema),
+  productsController.bulkArchive
+);
+router.post(
   '/import-csv',
   requirePermission('products.manage'),
   validateBody(csvImportSchema),
   productsController.importCsv
+);
+
+router.delete(
+  '/variants/:id',
+  requirePermission('products.manage'),
+  validateParams(uuidParamSchema),
+  productsController.deleteVariant
 );
 
 router.get('/:id', validateParams(uuidParamSchema), productsController.getProductById);
