@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { datePresetSchema } from '../../common/utils/dateRange.utils';
+
 const isoDateOrDateOnly = z
   .string()
   .trim()
@@ -14,7 +16,11 @@ const isoDateOrDateOnly = z
   );
 
 export const dashboardQuerySchema = z.object({
-  preset: z.enum(['today', 'week', 'month', 'year']).optional().default('today'),
+  preset: datePresetSchema.optional().default('today'),
+});
+
+export const reportsOverviewQuerySchema = z.object({
+  preset: datePresetSchema.optional().default('month'),
 });
 
 export const profitLossQuerySchema = z
@@ -34,4 +40,7 @@ export const profitLossQuerySchema = z
 
 export type DashboardPreset = z.infer<typeof dashboardQuerySchema>['preset'];
 export type DashboardQueryInput = z.infer<typeof dashboardQuerySchema>;
+export type ReportsOverviewQueryInput = z.infer<
+  typeof reportsOverviewQuerySchema
+>;
 export type ProfitLossQueryInput = z.infer<typeof profitLossQuerySchema>;

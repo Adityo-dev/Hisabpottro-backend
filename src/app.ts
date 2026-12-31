@@ -18,6 +18,7 @@ import { healthRouter } from './modules/health/health.routes';
 import { inventoryRouter } from './modules/inventory/inventory.routes';
 import { mediaRouter } from './modules/media/media.routes';
 import { partiesRouter } from './modules/parties/parties.routes';
+import { paymentsRouter } from './modules/payments/payments.routes';
 import { productsRouter } from './modules/products/products.routes';
 import { purchasesRouter } from './modules/purchases/purchases.routes';
 import { reportsRouter } from './modules/reports/reports.routes';
@@ -94,6 +95,7 @@ export function createApp(): Express {
   app.use('/api/v1/purchases', purchasesRouter);
   app.use('/api/v1/expenses', expensesRouter);
   app.use('/api/v1/cashbook', cashbookRouter);
+  app.use('/api/v1/payments', paymentsRouter);
   app.use('/api/v1/reports', reportsRouter);
   app.use('/api/v1', partiesRouter);
 

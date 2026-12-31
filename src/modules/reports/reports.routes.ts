@@ -7,6 +7,7 @@ import { reportsController } from './reports.controller';
 import {
   dashboardQuerySchema,
   profitLossQuerySchema,
+  reportsOverviewQuerySchema,
 } from './reports.schema';
 
 const router = Router();
@@ -16,6 +17,11 @@ router.get(
   '/dashboard',
   validateQuery(dashboardQuerySchema),
   reportsController.dashboard
+);
+router.get(
+  '/overview',
+  validateQuery(reportsOverviewQuerySchema),
+  reportsController.overview
 );
 router.get(
   '/profit-loss',

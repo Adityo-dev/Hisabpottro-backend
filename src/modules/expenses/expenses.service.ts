@@ -1,19 +1,69 @@
 import { AppError } from '../../common/errors/AppError';
 import { recordAuditLog } from '../../common/utils/audit';
+import {
+  type DatePreset,
+  getPresetDateRange,
+} from '../../common/utils/dateRange.utils';
+import { parseOptionalExpiryDate } from '../../common/utils/invoice.utils';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { prisma } from '../../config/prisma';
 import type {
   CreateExpenseCategoryInput,
   CreateExpenseInput,
+  ExpensesOverviewQueryInput,
+  ExpensesQueryInput,
   UpdateExpenseInput,
 } from './expenses.schema';
 
 export const expensesService = {
-  async listCategories(shopId: string) {
-    return prisma.expenseCategory.findMany({
-      where: { shopId, deletedAt: null },
-      orderBy: { name: 'asc' },
-    });
+  async listCategories(shopId: string, preset?: DatePreset) {
+    const range = preset ? getPresetDateRange(preset) : null;
+
+    const [categories, grouped] = await Promise.all([
+      prisma.expenseCategory.findMany({
+        where: { shopId, deletedAt: null },
+        orderBy: { name: 'asc' },
+      }),
+      prisma.expense.groupBy({
+        by: ['categoryId'],
+        where: {
+          shopId,
+          deletedAt: null,
+          ...(range ? { spentAt: { gte: range.start, lte: range.end } } : {}),
+        },
+        _sum: { amountPaisa: true },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const aggMap = new Map<
+      string,
+      { totalAmountPaisa: number; expenseCount: number }
+    >();
+    for (const row of grouped) {
+      aggMap.set(row.categoryId, {
+        totalAmountPaisa: row._sum.amountPaisa ?? 0,
+        expenseCount: row._count._all,
+      });
+    }
+
+    return categories
+      .map((cat) => {
+        const stats = aggMap.get(cat.id) ?? {
+          totalAmountPaisa: 0,
+          expenseCount: 0,
+        };
+        return {
+          ...cat,
+          totalAmountPaisa: stats.totalAmountPaisa,
+          expenseCount: stats.expenseCount,
+        };
+      })
+      .sort(
+        (a, b) =>
+          b.totalAmountPaisa - a.totalAmountPaisa ||
+          a.name.localeCompare(b.name)
+      );
   },
 
   async createCategory(
@@ -32,28 +82,119 @@ export const expensesService = {
         entityType: 'expense_category',
         entityId: cat.id,
       });
-      return cat;
+      return { ...cat, totalAmountPaisa: 0, expenseCount: 0 };
     });
   },
 
-  async listExpenses(
+  async deleteCategory(
     shopId: string,
-    page: number,
-    limit: number,
-    search?: string
+    actorUserId: string,
+    categoryId: string,
+    ipAddress?: string
   ) {
+    return prisma.$transaction(async (tx) => {
+      const existing = await tx.expenseCategory.findFirst({
+        where: { id: categoryId, shopId, deletedAt: null },
+      });
+      if (!existing) {
+        throw AppError.notFound('খরচের খাত পাওয়া যায়নি');
+      }
+
+      const usageCount = await tx.expense.count({
+        where: { shopId, categoryId, deletedAt: null },
+      });
+      if (usageCount > 0) {
+        throw AppError.conflict(
+          'এই খাতে খরচের হিসাব রয়েছে, তাই মুছা যাবে না'
+        );
+      }
+
+      await tx.expenseCategory.update({
+        where: { id: categoryId },
+        data: { deletedAt: new Date() },
+      });
+
+      await recordAuditLog(tx, {
+        shopId,
+        actorUserId,
+        action: 'EXPENSE_CATEGORY_DELETED',
+        entityType: 'expense_category',
+        entityId: categoryId,
+        ipAddress,
+      });
+    });
+  },
+
+  async getOverview(shopId: string, query: ExpensesOverviewQueryInput) {
+    const range = getPresetDateRange(query.preset);
+    const search = query.search?.trim();
+
+    const [categories, allPeriodExpenses] = await Promise.all([
+      this.listCategories(shopId, query.preset),
+      prisma.expense.findMany({
+        where: {
+          shopId,
+          deletedAt: null,
+          spentAt: { gte: range.start, lte: range.end },
+        },
+        orderBy: { spentAt: 'desc' },
+        include: { category: { select: { id: true, name: true } } },
+      }),
+    ]);
+
+    const totalAmountPaisa = allPeriodExpenses.reduce(
+      (sum, item) => sum + item.amountPaisa,
+      0
+    );
+    const topCategory =
+      categories.find((cat) => cat.totalAmountPaisa > 0) ?? null;
+
+    const searchLower = search?.toLowerCase() ?? '';
+    const items = allPeriodExpenses
+      .map((item) => ({
+        ...item,
+        categoryName: item.category.name,
+      }))
+      .filter((item) => {
+        if (query.categoryId && item.categoryId !== query.categoryId) {
+          return false;
+        }
+        if (!searchLower) return true;
+        return (
+          item.title.toLowerCase().includes(searchLower) ||
+          item.categoryName.toLowerCase().includes(searchLower) ||
+          (item.note?.toLowerCase().includes(searchLower) ?? false)
+        );
+      });
+
+    return {
+      preset: query.preset,
+      totalAmountPaisa,
+      expenseCount: allPeriodExpenses.length,
+      topCategoryName: topCategory?.name ?? null,
+      topCategoryAmountPaisa: topCategory?.totalAmountPaisa ?? 0,
+      categories,
+      items,
+    };
+  },
+
+  async listExpenses(shopId: string, query: ExpensesQueryInput) {
+    const range = query.preset ? getPresetDateRange(query.preset) : null;
     const where = {
       shopId,
       deletedAt: null,
-      ...(search
+      ...(range ? { spentAt: { gte: range.start, lte: range.end } } : {}),
+      ...(query.categoryId ? { categoryId: query.categoryId } : {}),
+      ...(query.search
         ? {
             OR: [
-              { title: { contains: search, mode: 'insensitive' as const } },
+              { title: { contains: query.search, mode: 'insensitive' as const } },
               {
                 category: {
-                  name: { contains: search, mode: 'insensitive' as const },
+                  name: { contains: query.search, mode: 'insensitive' as const },
                 },
               },
+              { note: { contains: query.search, mode: 'insensitive' as const } },
             ],
           }
         : {}),
@@ -64,13 +205,13 @@ export const expensesService = {
       prisma.expense.findMany({
         where,
         orderBy: { spentAt: 'desc' },
-        skip: (page - 1) * limit,
-        take: limit,
+        skip: (query.page - 1) * query.limit,
+        take: query.limit,
         include: { category: { select: { id: true, name: true } } },
       }),
     ]);
 
-    return { items, meta: buildPaginationMeta(page, limit, total) };
+    return { items, meta: buildPaginationMeta(query.page, query.limit, total) };
   },
 
   async createExpense(
@@ -87,7 +228,7 @@ export const expensesService = {
         throw AppError.badRequest('খরচের ক্যাটাগরি সঠিক নয়');
       }
 
-      const spentAt = input.spentAt ? new Date(input.spentAt) : new Date();
+      const spentAt = parseOptionalExpiryDate(input.spentAt) ?? new Date();
       const expense = await tx.expense.create({
         data: {
           shopId,
@@ -95,7 +236,7 @@ export const expensesService = {
           title: input.title,
           amountPaisa: input.amountPaisa,
           paymentMethod: input.paymentMethod,
-          note: input.note ?? null,
+          note: input.note?.trim() || null,
           spentAt,
           recordedBy: actorUserId,
         },
@@ -145,11 +286,35 @@ export const expensesService = {
         throw AppError.notFound('খরচ পাওয়া যায়নি');
       }
 
+      if (input.categoryId !== undefined) {
+        const category = await tx.expenseCategory.findFirst({
+          where: { id: input.categoryId, shopId, deletedAt: null },
+        });
+        if (!category) {
+          throw AppError.badRequest('খরচের ক্যাটাগরি সঠিক নয়');
+        }
+      }
+
+      const parsedSpentAt =
+        input.spentAt !== undefined
+          ? parseOptionalExpiryDate(input.spentAt) ?? undefined
+          : undefined;
+
       const updated = await tx.expense.update({
         where: { id: expenseId },
         data: {
-          ...input,
-          ...(input.spentAt ? { spentAt: new Date(input.spentAt) } : {}),
+          ...(input.categoryId !== undefined
+            ? { categoryId: input.categoryId }
+            : {}),
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.amountPaisa !== undefined
+            ? { amountPaisa: input.amountPaisa }
+            : {}),
+          ...(input.paymentMethod !== undefined
+            ? { paymentMethod: input.paymentMethod }
+            : {}),
+          ...(input.note !== undefined ? { note: input.note?.trim() || null } : {}),
+          ...(parsedSpentAt ? { spentAt: parsedSpentAt } : {}),
         },
         include: { category: { select: { id: true, name: true } } },
       });
@@ -169,7 +334,7 @@ export const expensesService = {
             ? { paymentMethod: input.paymentMethod }
             : {}),
           ...(input.title !== undefined ? { note: input.title } : {}),
-          ...(input.spentAt ? { entryAt: new Date(input.spentAt) } : {}),
+          ...(parsedSpentAt ? { entryAt: parsedSpentAt } : {}),
         },
       });
 

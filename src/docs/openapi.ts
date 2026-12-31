@@ -9,12 +9,19 @@ import {
   refreshTokenSchema,
   registerShopSchema,
 } from '../modules/auth/auth.schema';
-import { createCashbookEntrySchema } from '../modules/cashbook/cashbook.schema';
+import {
+  cashbookQuerySchema,
+  createCashbookEntrySchema,
+} from '../modules/cashbook/cashbook.schema';
 import {
   createExpenseCategorySchema,
   createExpenseSchema,
+  expenseCategoriesQuerySchema,
+  expensesOverviewQuerySchema,
+  expensesQuerySchema,
   updateExpenseSchema,
 } from '../modules/expenses/expenses.schema';
+import { paymentsQuerySchema } from '../modules/payments/payments.schema';
 import {
   stockAdjustmentSchema,
   stockMovementQuerySchema,
@@ -56,6 +63,7 @@ import {
 import {
   dashboardQuerySchema,
   profitLossQuerySchema,
+  reportsOverviewQuerySchema,
 } from '../modules/reports/reports.schema';
 import {
   collectSalePaymentSchema,
@@ -743,8 +751,9 @@ export function buildOpenApiSpec(port: number): JsonRecord {
       '/api/v1/expenses/categories': {
         get: {
           tags: ['Expenses'],
-          summary: 'খরচের ক্যাটাগরি তালিকা',
+          summary: 'খরচের ক্যাটাগরি তালিকা (পিরিয়ড মোট খরচসহ)',
           security: authSecurity,
+          parameters: queryParamsFromZod(expenseCategoriesQuerySchema),
           responses: okResponses(),
         },
         post: {
@@ -755,12 +764,30 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           responses: okResponses(true),
         },
       },
+      '/api/v1/expenses/categories/{id}': {
+        delete: {
+          tags: ['Expenses'],
+          summary: 'অব্যবহৃত খরচের ক্যাটাগরি মুছে ফেলা',
+          security: authSecurity,
+          parameters: [uuidIdParam],
+          responses: okResponses(),
+        },
+      },
+      '/api/v1/expenses/overview': {
+        get: {
+          tags: ['Expenses'],
+          summary: 'খরচের সম্পূর্ণ ওভারভিউ ও খাতভিত্তিক সারাংশ',
+          security: authSecurity,
+          parameters: queryParamsFromZod(expensesOverviewQuerySchema),
+          responses: okResponses(),
+        },
+      },
       '/api/v1/expenses': {
         get: {
           tags: ['Expenses'],
           summary: 'দোকানের খরচের তালিকা',
           security: authSecurity,
-          parameters: queryParamsFromZod(paginationQuerySchema),
+          parameters: queryParamsFromZod(expensesQuerySchema),
           responses: okResponses(),
         },
         post: {
@@ -793,7 +820,7 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           tags: ['Cashbook'],
           summary: 'পেমেন্ট মেথড অনুযায়ী ক্যাশ স্থিতি ও এন্ট্রি তালিকা',
           security: authSecurity,
-          parameters: queryParamsFromZod(paginationQuerySchema),
+          parameters: queryParamsFromZod(cashbookQuerySchema),
           responses: okResponses(),
         },
         post: {
@@ -804,12 +831,30 @@ export function buildOpenApiSpec(port: number): JsonRecord {
           responses: okResponses(true),
         },
       },
+      '/api/v1/payments': {
+        get: {
+          tags: ['Payments'],
+          summary: 'সকল পেমেন্ট অ্যাকাউন্ট সারাংশ ও লেনদেন ইতিহাস',
+          security: authSecurity,
+          parameters: queryParamsFromZod(paymentsQuerySchema),
+          responses: okResponses(),
+        },
+      },
       '/api/v1/reports/dashboard': {
         get: {
           tags: ['Reports'],
           summary: 'ড্যাশবোর্ড KPI, ৭ দিনের চার্ট, লো-স্টক ও সাম্প্রতিক লেনদেন',
           security: authSecurity,
           parameters: queryParamsFromZod(dashboardQuerySchema),
+          responses: okResponses(),
+        },
+      },
+      '/api/v1/reports/overview': {
+        get: {
+          tags: ['Reports'],
+          summary: 'সম্পূর্ণ রিপোর্টস ওভারভিউ (P&L, সেরা পণ্য, স্টক ও বাকি)',
+          security: authSecurity,
+          parameters: queryParamsFromZod(reportsOverviewQuerySchema),
           responses: okResponses(),
         },
       },

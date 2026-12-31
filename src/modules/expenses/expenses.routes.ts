@@ -8,25 +8,41 @@ import {
   validateQuery,
 } from '../../common/middleware/validate';
 import { uuidParamSchema } from '../../common/utils/digits';
-import { paginationQuerySchema } from '../../common/utils/pagination';
 import { expensesController } from './expenses.controller';
 import {
   createExpenseCategorySchema,
   createExpenseSchema,
+  expenseCategoriesQuerySchema,
+  expensesOverviewQuerySchema,
+  expensesQuerySchema,
   updateExpenseSchema,
 } from './expenses.schema';
 
 const router = Router();
 router.use(authenticate, requirePermission('expenses.manage'));
 
-router.get('/categories', expensesController.listCategories);
+router.get(
+  '/categories',
+  validateQuery(expenseCategoriesQuerySchema),
+  expensesController.listCategories
+);
 router.post(
   '/categories',
   validateBody(createExpenseCategorySchema),
   expensesController.createCategory
 );
+router.delete(
+  '/categories/:id',
+  validateParams(uuidParamSchema),
+  expensesController.removeCategory
+);
 
-router.get('/', validateQuery(paginationQuerySchema), expensesController.list);
+router.get(
+  '/overview',
+  validateQuery(expensesOverviewQuerySchema),
+  expensesController.overview
+);
+router.get('/', validateQuery(expensesQuerySchema), expensesController.list);
 router.post('/', validateBody(createExpenseSchema), expensesController.create);
 router.patch(
   '/:id',

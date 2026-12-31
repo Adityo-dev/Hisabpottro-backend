@@ -5,13 +5,20 @@ import { sendSuccess } from '../../common/utils/apiResponse';
 import type {
   CreateExpenseCategoryInput,
   CreateExpenseInput,
+  ExpenseCategoriesQueryInput,
+  ExpensesOverviewQueryInput,
+  ExpensesQueryInput,
   UpdateExpenseInput,
 } from './expenses.schema';
 import { expensesService } from './expenses.service';
 
 export const expensesController = {
   async listCategories(req: Request, res: Response) {
-    const data = await expensesService.listCategories(req.auth!.shopId);
+    const query = getQuery<ExpenseCategoriesQueryInput>(res);
+    const data = await expensesService.listCategories(
+      req.auth!.shopId,
+      query.preset
+    );
     sendSuccess(res, data);
   },
 
@@ -25,13 +32,28 @@ export const expensesController = {
     sendSuccess(res, data, 201);
   },
 
+  async removeCategory(req: Request, res: Response) {
+    const { id } = getParams<{ id: string }>(res);
+    await expensesService.deleteCategory(
+      req.auth!.shopId,
+      req.auth!.userId,
+      id,
+      req.ip
+    );
+    sendSuccess(res, { deleted: true });
+  },
+
+  async overview(req: Request, res: Response) {
+    const query = getQuery<ExpensesOverviewQueryInput>(res);
+    const data = await expensesService.getOverview(req.auth!.shopId, query);
+    sendSuccess(res, data);
+  },
+
   async list(req: Request, res: Response) {
-    const query = getQuery<{ page: number; limit: number; search?: string }>(res);
+    const query = getQuery<ExpensesQueryInput>(res);
     const { items, meta } = await expensesService.listExpenses(
       req.auth!.shopId,
-      query.page,
-      query.limit,
-      query.search
+      query
     );
     sendSuccess(res, items, 200, meta);
   },
