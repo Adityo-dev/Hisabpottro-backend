@@ -2,6 +2,7 @@ import { Router } from 'express';
 
 import { authenticate } from '../../common/middleware/authenticate';
 import { requirePermission } from '../../common/middleware/authorize';
+import { requireIdempotency } from '../../common/middleware/idempotency';
 import {
   validateBody,
   validateParams,
@@ -43,7 +44,12 @@ router.get(
   expensesController.overview
 );
 router.get('/', validateQuery(expensesQuerySchema), expensesController.list);
-router.post('/', validateBody(createExpenseSchema), expensesController.create);
+router.post(
+  '/',
+  validateBody(createExpenseSchema),
+  requireIdempotency,
+  expensesController.create
+);
 router.patch(
   '/:id',
   validateParams(uuidParamSchema),

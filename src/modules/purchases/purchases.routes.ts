@@ -2,6 +2,7 @@ import { Router } from 'express';
 
 import { authenticate } from '../../common/middleware/authenticate';
 import { requirePermission } from '../../common/middleware/authorize';
+import { requireIdempotency } from '../../common/middleware/idempotency';
 import {
   validateBody,
   validateParams,
@@ -29,6 +30,7 @@ router.post(
   '/',
   requirePermission('purchases.manage'),
   validateBody(createPurchaseSchema),
+  requireIdempotency,
   purchasesController.create
 );
 router.post(
@@ -36,6 +38,7 @@ router.post(
   requirePermission('purchases.manage'),
   validateParams(uuidParamSchema),
   validateBody(payPurchaseDueSchema),
+  requireIdempotency,
   purchasesController.payDue
 );
 router.post(
@@ -43,6 +46,7 @@ router.post(
   requirePermission('purchases.manage'),
   validateParams(uuidParamSchema),
   validateBody(purchaseReturnSchema),
+  requireIdempotency,
   purchasesController.returnPurchase
 );
 

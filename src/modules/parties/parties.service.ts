@@ -1,6 +1,11 @@
 import { AppError } from '../../common/errors/AppError';
 import { recordAuditLog } from '../../common/utils/audit';
+import { derivePaymentStatus } from '../../common/utils/calculations/payment.calculation';
 import { normalizeDigitsToEnglish } from '../../common/utils/digits';
+import {
+  computeInvoiceNetSummary,
+  loadInvoiceReturnContext,
+} from '../../common/utils/invoice.utils';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { prisma } from '../../config/prisma';
 import type {
@@ -13,6 +18,69 @@ import type {
 } from './parties.schema';
 
 type PartyKind = 'customer' | 'supplier';
+
+function formatTakaError(paisa: number): string {
+  return `৳ ${(Math.max(0, paisa) / 100).toFixed(2)}`;
+}
+
+async function allocateOpenInvoicesFifo(params: {
+  readonly invoices: readonly {
+    readonly id: string;
+    readonly subtotalPaisa: number;
+    readonly grandTotalPaisa: number;
+    readonly paidPaisa: number;
+    readonly status: string;
+    readonly items: readonly {
+      readonly id: string;
+      readonly productId: string;
+      readonly variantId: string | null;
+      readonly baseQuantity: unknown;
+      readonly displayQuantity: unknown;
+      readonly conversionFactor: unknown;
+      readonly netTotalPaisa: number;
+    }[];
+  }[];
+  readonly totalAmountPaisa: number;
+  readonly movementsByRefId: Map<
+    string,
+    Array<{
+      readonly productId: string;
+      readonly variantId: string | null;
+      readonly quantityDelta: never;
+    }>
+  >;
+  readonly cashRefundByRefId: Map<string, number>;
+  readonly onUpdateInvoice: (
+    invoiceId: string,
+    nextPaidPaisa: number,
+    nextPaymentStatus: ReturnType<typeof derivePaymentStatus>
+  ) => Promise<void>;
+}) {
+  let remaining = params.totalAmountPaisa;
+  for (const inv of params.invoices) {
+    if (remaining <= 0) break;
+    const summary = computeInvoiceNetSummary({
+      items: inv.items as Parameters<typeof computeInvoiceNetSummary>[0]['items'],
+      subtotalPaisa: inv.subtotalPaisa,
+      grandTotalPaisa: inv.grandTotalPaisa,
+      paidPaisa: inv.paidPaisa,
+      status: inv.status,
+      returnMovements: params.movementsByRefId.get(inv.id) ?? [],
+      cashRefundedPaisa: params.cashRefundByRefId.get(inv.id) ?? 0,
+    });
+    if (summary.remainingDuePaisa <= 0) continue;
+
+    const applied = Math.min(remaining, summary.remainingDuePaisa);
+    remaining -= applied;
+
+    const nextPaidPaisa = inv.paidPaisa + applied;
+    const nextPaymentStatus = derivePaymentStatus(
+      summary.netGrandTotalPaisa,
+      summary.rawNetPaidPaisa + applied
+    );
+    await params.onUpdateInvoice(inv.id, nextPaidPaisa, nextPaymentStatus);
+  }
+}
 
 async function buildLedgerTotalsMap(shopId: string, partyType: PartyKind) {
   const rows = await prisma.ledgerEntry.groupBy({
@@ -399,6 +467,28 @@ export const partiesService = {
         return entry;
       }
 
+      const ledgerAgg = await tx.ledgerEntry.aggregate({
+        where: {
+          shopId,
+          partyType: 'customer',
+          partyId: customer.id,
+          deletedAt: null,
+        },
+        _sum: { debitPaisa: true, creditPaisa: true },
+      });
+      const currentDuePaisa = Math.max(
+        0,
+        (ledgerAgg._sum.debitPaisa ?? 0) - (ledgerAgg._sum.creditPaisa ?? 0)
+      );
+      if (currentDuePaisa <= 0) {
+        throw AppError.badRequest('এই কাস্টমারের কোনো বকেয়া নেই');
+      }
+      if (input.amountPaisa > currentDuePaisa) {
+        throw AppError.badRequest(
+          `বর্তমান বকেয়ার (${formatTakaError(currentDuePaisa)}) চেয়ে বেশি টাকা আদায় করা যাবে না`
+        );
+      }
+
       const collectionNote = input.note?.trim() || 'বাকি আদায়';
       const payment = await tx.payment.create({
         data: {
@@ -415,6 +505,39 @@ export const partiesService = {
           recordedBy: actorUserId,
         },
       });
+
+      const openSales = await tx.sale.findMany({
+        where: {
+          shopId,
+          customerId: customer.id,
+          deletedAt: null,
+          status: { in: ['completed', 'partial_return'] },
+          paymentStatus: { in: ['due', 'partial'] },
+        },
+        orderBy: [{ soldAt: 'asc' }, { createdAt: 'asc' }],
+        include: { items: { where: { deletedAt: null } } },
+      });
+
+      if (openSales.length > 0) {
+        const partialIds = openSales
+          .filter((s) => s.status === 'partial_return')
+          .map((s) => s.id);
+        const { movementsByRefId, cashRefundByRefId } =
+          await loadInvoiceReturnContext(tx, shopId, 'sale_return', partialIds);
+
+        await allocateOpenInvoicesFifo({
+          invoices: openSales,
+          totalAmountPaisa: input.amountPaisa,
+          movementsByRefId: movementsByRefId as never,
+          cashRefundByRefId,
+          onUpdateInvoice: async (saleId, nextPaidPaisa, nextPaymentStatus) => {
+            await tx.sale.update({
+              where: { id: saleId },
+              data: { paidPaisa: nextPaidPaisa, paymentStatus: nextPaymentStatus },
+            });
+          },
+        });
+      }
 
       const ledger = await tx.ledgerEntry.create({
         data: {
@@ -707,6 +830,28 @@ export const partiesService = {
         throw AppError.notFound('সাপ্লায়ার পাওয়া যায়নি');
       }
 
+      const ledgerAgg = await tx.ledgerEntry.aggregate({
+        where: {
+          shopId,
+          partyType: 'supplier',
+          partyId: supplier.id,
+          deletedAt: null,
+        },
+        _sum: { debitPaisa: true, creditPaisa: true },
+      });
+      const currentPayablePaisa = Math.max(
+        0,
+        (ledgerAgg._sum.creditPaisa ?? 0) - (ledgerAgg._sum.debitPaisa ?? 0)
+      );
+      if (currentPayablePaisa <= 0) {
+        throw AppError.badRequest('এই সাপ্লায়ারের কোনো বকেয়া দেনা নেই');
+      }
+      if (input.amountPaisa > currentPayablePaisa) {
+        throw AppError.badRequest(
+          `বর্তমান দেনার (${formatTakaError(currentPayablePaisa)}) চেয়ে বেশি টাকা পরিশোধ করা যাবে না`
+        );
+      }
+
       const now = new Date();
       const paymentNote = input.note?.trim() || 'সাপ্লায়ার দেনা পরিশোধ';
       const payment = await tx.payment.create({
@@ -724,6 +869,48 @@ export const partiesService = {
           recordedBy: actorUserId,
         },
       });
+
+      const openPurchases = await tx.purchase.findMany({
+        where: {
+          shopId,
+          supplierId: supplier.id,
+          deletedAt: null,
+          status: { in: ['completed', 'partial_return'] },
+          paymentStatus: { in: ['due', 'partial'] },
+        },
+        orderBy: [{ purchasedAt: 'asc' }, { createdAt: 'asc' }],
+        include: { items: { where: { deletedAt: null } } },
+      });
+
+      if (openPurchases.length > 0) {
+        const partialIds = openPurchases
+          .filter((p) => p.status === 'partial_return')
+          .map((p) => p.id);
+        const { movementsByRefId, cashRefundByRefId } =
+          await loadInvoiceReturnContext(
+            tx,
+            shopId,
+            'purchase_return',
+            partialIds
+          );
+
+        await allocateOpenInvoicesFifo({
+          invoices: openPurchases,
+          totalAmountPaisa: input.amountPaisa,
+          movementsByRefId: movementsByRefId as never,
+          cashRefundByRefId,
+          onUpdateInvoice: async (
+            purchaseId,
+            nextPaidPaisa,
+            nextPaymentStatus
+          ) => {
+            await tx.purchase.update({
+              where: { id: purchaseId },
+              data: { paidPaisa: nextPaidPaisa, paymentStatus: nextPaymentStatus },
+            });
+          },
+        });
+      }
 
       const ledger = await tx.ledgerEntry.create({
         data: {

@@ -5,8 +5,8 @@ import { env } from './config/env';
 import { disconnectPrisma, prisma } from './config/prisma';
 
 async function connectWithRetry(
-  maxAttempts = 4,
-  delayMs = 2000
+  maxAttempts = 6,
+  delayMs = 2500
 ): Promise<void> {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {

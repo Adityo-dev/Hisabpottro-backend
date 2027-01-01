@@ -2,6 +2,7 @@ import { Router } from 'express';
 
 import { authenticate } from '../../common/middleware/authenticate';
 import { requirePermission } from '../../common/middleware/authorize';
+import { requireIdempotency } from '../../common/middleware/idempotency';
 import {
   validateBody,
   validateParams,
@@ -52,6 +53,7 @@ router.post(
   requirePermission('parties.manage'),
   validateParams(uuidParamSchema),
   validateBody(customerKhataEntrySchema),
+  requireIdempotency,
   partiesController.addCustomerKhata
 );
 
@@ -83,6 +85,7 @@ router.post(
   requirePermission('parties.manage'),
   validateParams(uuidParamSchema),
   validateBody(supplierPaymentSchema),
+  requireIdempotency,
   partiesController.paySupplier
 );
 

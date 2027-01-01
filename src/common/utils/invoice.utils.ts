@@ -1,10 +1,43 @@
 import Decimal from 'decimal.js';
 
-import type { PaymentMethod } from '@prisma/client';
+import type { PaymentMethod, PaymentStatus, Prisma } from '@prisma/client';
 
 import { AppError } from '../errors/AppError';
+import { convertToBaseUnitQuantity } from './calculations/inventory.calculation';
+import { derivePaymentStatus } from './calculations/payment.calculation';
+import { calculateReturnLineRefundPaisa } from './calculations/sales.calculation';
 
 export type InvoiceFilterTab = 'all' | 'paid' | 'partial' | 'due' | 'returned';
+
+export interface InvoiceLineForNetSummary {
+  readonly id: string;
+  readonly productId: string;
+  readonly variantId?: string | null;
+  readonly baseQuantity: number | Decimal;
+  readonly displayQuantity: number | Decimal;
+  readonly conversionFactor: number | Decimal;
+  readonly costPricePaisa?: number;
+  readonly netTotalPaisa: number;
+}
+
+export interface InvoiceNetItemSummary {
+  readonly returnedDisplayQuantity: number;
+  readonly returnedBaseQuantity: number;
+  readonly netBaseQuantity: number;
+  readonly netRevenuePaisa: number;
+  readonly returnedValuePaisa: number;
+}
+
+export interface InvoiceNetSummary {
+  readonly returnedValuePaisa: number;
+  readonly cashRefundedPaisa: number;
+  readonly netGrandTotalPaisa: number;
+  readonly rawNetPaidPaisa: number;
+  readonly netCollectedPaisa: number;
+  readonly remainingDuePaisa: number;
+  readonly effectivePaymentStatus: PaymentStatus;
+  readonly itemSummaries: Map<string, InvoiceNetItemSummary>;
+}
 
 export interface InvoicePaymentInput {
   readonly method: PaymentMethod;
@@ -134,4 +167,214 @@ export function computeReturnedDisplayByItemId(
   }
 
   return returnedMap;
+}
+
+/**
+ * Computes net-of-return invoice totals, remaining collectible/payable balance,
+ * and net item quantities using return stock movements and cash return payments.
+ */
+export function computeInvoiceNetSummary(params: {
+  readonly items: readonly InvoiceLineForNetSummary[];
+  readonly subtotalPaisa: number;
+  readonly grandTotalPaisa: number;
+  readonly paidPaisa: number;
+  readonly status: string;
+  readonly returnMovements: readonly {
+    readonly productId: string;
+    readonly variantId?: string | null;
+    readonly quantityDelta: number | Decimal;
+  }[];
+  readonly cashRefundedPaisa: number;
+}): InvoiceNetSummary {
+  const {
+    items,
+    subtotalPaisa,
+    grandTotalPaisa,
+    paidPaisa,
+    status,
+    returnMovements,
+    cashRefundedPaisa,
+  } = params;
+
+  const returnedByItem = computeReturnedDisplayByItemId(items, returnMovements);
+  const itemSummaries = new Map<string, InvoiceNetItemSummary>();
+  let rawReturnedTotalPaisa = 0;
+
+  for (const item of items) {
+    const origDisplay = Math.max(0, Number(item.displayQuantity));
+    const origBase = Math.max(0, Number(item.baseQuantity));
+    const factor = Math.max(1, Number(item.conversionFactor));
+    const returnedDisplay = Math.min(
+      origDisplay,
+      returnedByItem.get(item.id) ?? 0
+    );
+    const returnedBase = Math.min(
+      origBase,
+      convertToBaseUnitQuantity(returnedDisplay, factor)
+    );
+    const netBase = new Decimal(origBase)
+      .minus(returnedBase)
+      .clamp(0, origBase)
+      .toDecimalPlaces(4, Decimal.ROUND_HALF_UP)
+      .toNumber();
+
+    const itemReturnedValue =
+      returnedDisplay > 0
+        ? calculateReturnLineRefundPaisa({
+            originalLineNetPaisa: item.netTotalPaisa,
+            originalSubtotalPaisa: subtotalPaisa,
+            originalGrandTotalPaisa: grandTotalPaisa,
+            originalQty: origDisplay,
+            returnQty: returnedDisplay,
+          })
+        : 0;
+
+    rawReturnedTotalPaisa += itemReturnedValue;
+
+    const lineReturnProportion =
+      origDisplay > 0 && returnedDisplay > 0
+        ? new Decimal(item.netTotalPaisa)
+            .mul(returnedDisplay)
+            .div(origDisplay)
+            .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+            .toNumber()
+        : 0;
+
+    const netRevenuePaisa =
+      status === 'void' || status === 'returned'
+        ? 0
+        : Math.max(0, item.netTotalPaisa - lineReturnProportion);
+
+    itemSummaries.set(item.id, {
+      returnedDisplayQuantity: returnedDisplay,
+      returnedBaseQuantity: returnedBase,
+      netBaseQuantity: netBase,
+      netRevenuePaisa,
+      returnedValuePaisa: itemReturnedValue,
+    });
+  }
+
+  const safeGrandTotal = Math.max(0, Math.round(grandTotalPaisa));
+  const safeCashRefund = Math.max(0, Math.round(cashRefundedPaisa));
+  const safePaid = Math.max(0, Math.round(paidPaisa));
+
+  const returnedValuePaisa =
+    status === 'returned'
+      ? safeGrandTotal
+      : Math.min(safeGrandTotal, rawReturnedTotalPaisa);
+
+  const netGrandTotalPaisa =
+    status === 'void' || status === 'returned'
+      ? 0
+      : Math.max(0, safeGrandTotal - returnedValuePaisa);
+
+  const rawNetPaidPaisa = Math.max(0, safePaid - safeCashRefund);
+  const netCollectedPaisa = Math.min(netGrandTotalPaisa, rawNetPaidPaisa);
+  const remainingDuePaisa =
+    status === 'void' || status === 'returned'
+      ? 0
+      : Math.max(0, netGrandTotalPaisa - rawNetPaidPaisa);
+
+  const effectivePaymentStatus = derivePaymentStatus(
+    netGrandTotalPaisa,
+    rawNetPaidPaisa
+  );
+
+  return {
+    returnedValuePaisa,
+    cashRefundedPaisa: safeCashRefund,
+    netGrandTotalPaisa,
+    rawNetPaidPaisa,
+    netCollectedPaisa,
+    remainingDuePaisa,
+    effectivePaymentStatus,
+    itemSummaries,
+  };
+}
+
+/**
+ * Batch-fetches return stock movements and cash return payments for multiple
+ * partial_return invoices in a single round-trip (short-circuits when ids is empty).
+ */
+export async function loadInvoiceReturnContext(
+  db: Pick<Prisma.TransactionClient, 'stockMovement' | 'payment'>,
+  shopId: string,
+  referenceType: 'sale_return' | 'purchase_return',
+  referenceIds: readonly string[]
+): Promise<{
+  readonly movementsByRefId: Map<
+    string,
+    Array<{
+      readonly productId: string;
+      readonly variantId: string | null;
+      readonly quantityDelta: Decimal;
+    }>
+  >;
+  readonly cashRefundByRefId: Map<string, number>;
+}> {
+  const movementsByRefId = new Map<
+    string,
+    Array<{
+      readonly productId: string;
+      readonly variantId: string | null;
+      readonly quantityDelta: Decimal;
+    }>
+  >();
+  const cashRefundByRefId = new Map<string, number>();
+
+  const uniqueIds = Array.from(new Set(referenceIds));
+  if (uniqueIds.length === 0) {
+    return { movementsByRefId, cashRefundByRefId };
+  }
+
+  const [movements, payments] = await Promise.all([
+    db.stockMovement.findMany({
+      where: {
+        shopId,
+        referenceType,
+        referenceId: { in: uniqueIds },
+        deletedAt: null,
+      },
+      select: {
+        referenceId: true,
+        productId: true,
+        variantId: true,
+        quantityDelta: true,
+      },
+    }),
+    db.payment.findMany({
+      where: {
+        shopId,
+        referenceType,
+        referenceId: { in: uniqueIds },
+        direction: referenceType === 'sale_return' ? 'out' : 'in',
+        deletedAt: null,
+      },
+      select: {
+        referenceId: true,
+        amountPaisa: true,
+      },
+    }),
+  ]);
+
+  for (const mv of movements) {
+    if (!mv.referenceId) continue;
+    const list = movementsByRefId.get(mv.referenceId) ?? [];
+    list.push({
+      productId: mv.productId,
+      variantId: mv.variantId,
+      quantityDelta: mv.quantityDelta,
+    });
+    movementsByRefId.set(mv.referenceId, list);
+  }
+
+  for (const p of payments) {
+    if (!p.referenceId) continue;
+    cashRefundByRefId.set(
+      p.referenceId,
+      (cashRefundByRefId.get(p.referenceId) ?? 0) + p.amountPaisa
+    );
+  }
+
+  return { movementsByRefId, cashRefundByRefId };
 }

@@ -15,7 +15,8 @@ import { normalizeDigitsToEnglish } from '../../common/utils/digits';
 import {
   allocateInvoicePayments,
   buildInvoiceFilterWhere,
-  computeReturnedDisplayByItemId,
+  computeInvoiceNetSummary,
+  loadInvoiceReturnContext,
   parseOptionalExpiryDate,
 } from '../../common/utils/invoice.utils';
 import { buildPaginationMeta } from '../../common/utils/pagination';
@@ -88,11 +89,56 @@ export const purchasesService = {
       }),
     ]);
 
-    const items = rawItems.map((p) => ({
-      ...p,
-      payablePaisa: Math.max(0, p.grandTotalPaisa - p.paidPaisa),
-      itemCount: p._count.items,
-    }));
+    const partialReturnIds = rawItems
+      .filter((p) => p.status === 'partial_return')
+      .map((p) => p.id);
+
+    const [partialPurchaseItems, returnCtx] = await Promise.all([
+      partialReturnIds.length > 0
+        ? prisma.purchaseItem.findMany({
+            where: { purchaseId: { in: partialReturnIds }, deletedAt: null },
+          })
+        : Promise.resolve([]),
+      loadInvoiceReturnContext(
+        prisma,
+        shopId,
+        'purchase_return',
+        partialReturnIds
+      ),
+    ]);
+
+    const itemsByPurchaseId = new Map<string, typeof partialPurchaseItems>();
+    for (const item of partialPurchaseItems) {
+      const list = itemsByPurchaseId.get(item.purchaseId) ?? [];
+      list.push(item);
+      itemsByPurchaseId.set(item.purchaseId, list);
+    }
+
+    const items = rawItems.map((p) => {
+      let payablePaisa =
+        p.status === 'void' || p.status === 'returned'
+          ? 0
+          : Math.max(0, p.grandTotalPaisa - p.paidPaisa);
+
+      if (p.status === 'partial_return') {
+        const net = computeInvoiceNetSummary({
+          items: itemsByPurchaseId.get(p.id) ?? [],
+          subtotalPaisa: p.subtotalPaisa,
+          grandTotalPaisa: p.grandTotalPaisa,
+          paidPaisa: p.paidPaisa,
+          status: p.status,
+          returnMovements: returnCtx.movementsByRefId.get(p.id) ?? [],
+          cashRefundedPaisa: returnCtx.cashRefundByRefId.get(p.id) ?? 0,
+        });
+        payablePaisa = net.remainingDuePaisa;
+      }
+
+      return {
+        ...p,
+        payablePaisa,
+        itemCount: p._count.items,
+      };
+    });
 
     return { items, meta: buildPaginationMeta(query.page, query.limit, total) };
   },
@@ -141,25 +187,40 @@ export const purchasesService = {
         : Promise.resolve([]),
     ]);
 
-    const returnedByItem = computeReturnedDisplayByItemId(
-      purchase.items,
-      returnMovements
-    );
     const stockMap = new Map<string, number>();
     for (const row of stockRows) {
       stockMap.set(row.productId, Number(row._sum.quantityDelta ?? 0));
     }
 
+    const cashRefundReceivedPaisa = payments
+      .filter(
+        (p) => p.referenceType === 'purchase_return' && p.direction === 'in'
+      )
+      .reduce((sum, p) => sum + p.amountPaisa, 0);
+
+    const netSummary = computeInvoiceNetSummary({
+      items: purchase.items,
+      subtotalPaisa: purchase.subtotalPaisa,
+      grandTotalPaisa: purchase.grandTotalPaisa,
+      paidPaisa: purchase.paidPaisa,
+      status: purchase.status,
+      returnMovements,
+      cashRefundedPaisa: cashRefundReceivedPaisa,
+    });
+
     return {
       ...purchase,
-      payablePaisa: Math.max(0, purchase.grandTotalPaisa - purchase.paidPaisa),
+      payablePaisa: netSummary.remainingDuePaisa,
+      returnedValuePaisa: netSummary.returnedValuePaisa,
+      cashRefundReceivedPaisa: netSummary.cashRefundedPaisa,
       itemCount: purchase.items.length,
       items: purchase.items.map((item) => ({
         ...item,
         baseQuantity: Number(item.baseQuantity),
         displayQuantity: Number(item.displayQuantity),
         conversionFactor: Number(item.conversionFactor),
-        returnedDisplayQuantity: returnedByItem.get(item.id) ?? 0,
+        returnedDisplayQuantity:
+          netSummary.itemSummaries.get(item.id)?.returnedDisplayQuantity ?? 0,
         currentProductStock: stockMap.get(item.productId) ?? 0,
       })),
       payments,
@@ -285,15 +346,22 @@ export const purchasesService = {
         },
       });
 
+      const costMap = new Map<string, number>(
+        products.map((p) => [p.id, p.purchasePricePaisa])
+      );
+
       for (const line of preparedLines) {
         const existingQty = stockMap.get(line.product.id) ?? 0;
+        const existingAvgCostPaisa =
+          costMap.get(line.product.id) ?? line.product.purchasePricePaisa;
         const newAvgCost = calculateWeightedAverageCostPaisa({
           existingQty,
-          existingAvgCostPaisa: line.product.purchasePricePaisa,
+          existingAvgCostPaisa,
           incomingQty: line.baseQuantity,
           incomingUnitCostPaisa: line.baseCostPerUnit,
         });
         stockMap.set(line.product.id, existingQty + line.baseQuantity);
+        costMap.set(line.product.id, newAvgCost);
 
         await tx.product.update({
           where: { id: line.product.id },
@@ -426,30 +494,61 @@ export const purchasesService = {
         where: { id: purchaseId, shopId, deletedAt: null },
         include: {
           supplier: { select: { id: true, name: true, companyName: true } },
+          items: { where: { deletedAt: null } },
         },
       });
       if (!purchase) {
         throw AppError.notFound('ক্রয় চালান পাওয়া যায়নি');
       }
-      if (purchase.status === 'void') {
-        throw AppError.conflict('বাতিল চালানে দেনা পরিশোধ করা যাবে না');
+      if (purchase.status === 'void' || purchase.status === 'returned') {
+        throw AppError.conflict('রিটার্ন বা বাতিল চালানে দেনা পরিশোধ করা যাবে না');
       }
 
-      const remainingPayable = Math.max(
-        0,
-        purchase.grandTotalPaisa - purchase.paidPaisa
+      const returnCtx = await loadInvoiceReturnContext(
+        tx,
+        shopId,
+        'purchase_return',
+        purchase.status === 'partial_return' ? [purchase.id] : []
       );
-      if (remainingPayable <= 0) {
+      const netSummary = computeInvoiceNetSummary({
+        items: purchase.items,
+        subtotalPaisa: purchase.subtotalPaisa,
+        grandTotalPaisa: purchase.grandTotalPaisa,
+        paidPaisa: purchase.paidPaisa,
+        status: purchase.status,
+        returnMovements: returnCtx.movementsByRefId.get(purchase.id) ?? [],
+        cashRefundedPaisa: returnCtx.cashRefundByRefId.get(purchase.id) ?? 0,
+      });
+
+      const supplierLedgerAgg = await tx.ledgerEntry.aggregate({
+        where: {
+          shopId,
+          partyType: 'supplier',
+          partyId: purchase.supplierId,
+          deletedAt: null,
+        },
+        _sum: { debitPaisa: true, creditPaisa: true },
+      });
+      const supplierNetPayable = Math.max(
+        0,
+        (supplierLedgerAgg._sum.creditPaisa ?? 0) -
+          (supplierLedgerAgg._sum.debitPaisa ?? 0)
+      );
+
+      const maxPayable = Math.min(netSummary.remainingDuePaisa, supplierNetPayable);
+      if (maxPayable <= 0) {
         throw AppError.badRequest('এই চালানে কোনো বকেয়া দেনা নেই');
       }
-      if (input.amountPaisa > remainingPayable) {
-        throw AppError.badRequest('বকেয়ার চেয়ে বেশি টাকা পরিশোধ করা যাবে না');
+      if (input.amountPaisa > maxPayable) {
+        throw AppError.badRequest(
+          `বকেয়ার (৳ ${(maxPayable / 100).toFixed(2)}) চেয়ে বেশি টাকা পরিশোধ করা যাবে না`
+        );
       }
 
       const nextPaid = purchase.paidPaisa + input.amountPaisa;
       const nextPaymentStatus = derivePaymentStatus(
-        purchase.grandTotalPaisa,
-        nextPaid
+        netSummary.netGrandTotalPaisa,
+        netSummary.rawNetPaidPaisa + input.amountPaisa
       );
       const now = new Date();
       const noteText =
@@ -553,17 +652,9 @@ export const purchasesService = {
         new Set(purchase.items.map((item) => item.productId))
       );
 
-      const [settings, priorReturnMovements, stockRows] = await Promise.all([
+      const [settings, priorCtx, stockRows] = await Promise.all([
         tx.shopSettings.findUnique({ where: { shopId } }),
-        tx.stockMovement.findMany({
-          where: {
-            shopId,
-            referenceType: 'purchase_return',
-            referenceId: purchase.id,
-            deletedAt: null,
-          },
-          select: { productId: true, variantId: true, quantityDelta: true },
-        }),
+        loadInvoiceReturnContext(tx, shopId, 'purchase_return', [purchase.id]),
         productIds.length > 0
           ? tx.stockMovement.groupBy({
               by: ['productId'],
@@ -574,10 +665,17 @@ export const purchasesService = {
       ]);
 
       const allowNegative = settings?.allowNegativeStock ?? false;
-      const alreadyReturnedMap = computeReturnedDisplayByItemId(
-        purchase.items,
-        priorReturnMovements
-      );
+      const priorMovements = priorCtx.movementsByRefId.get(purchase.id) ?? [];
+      const priorCashReceived = priorCtx.cashRefundByRefId.get(purchase.id) ?? 0;
+      const preReturnSummary = computeInvoiceNetSummary({
+        items: purchase.items,
+        subtotalPaisa: purchase.subtotalPaisa,
+        grandTotalPaisa: purchase.grandTotalPaisa,
+        paidPaisa: purchase.paidPaisa,
+        status: purchase.status,
+        returnMovements: priorMovements,
+        cashRefundedPaisa: priorCashReceived,
+      });
       const stockMap = new Map<string, number>();
       for (const row of stockRows) {
         stockMap.set(row.productId, Number(row._sum.quantityDelta ?? 0));
@@ -597,7 +695,9 @@ export const purchasesService = {
           throw AppError.badRequest('রিটার্ন আইটেমটি এই ক্রয় চালানে নেই');
         }
         const origQty = Number(purchaseItem.displayQuantity);
-        const alreadyReturned = alreadyReturnedMap.get(purchaseItem.id) ?? 0;
+        const alreadyReturned =
+          preReturnSummary.itemSummaries.get(purchaseItem.id)
+            ?.returnedDisplayQuantity ?? 0;
         const pendingAdd = newReturnByItem.get(purchaseItem.id) ?? 0;
         const remainingReturnable = Math.max(
           0,
@@ -656,23 +756,47 @@ export const purchasesService = {
         });
       }
 
+      const maxCashRefundReceived = Math.min(
+        totalCreditPaisa,
+        Math.max(0, totalCreditPaisa - preReturnSummary.remainingDuePaisa)
+      );
+      if (input.refundReceivedPaisa > maxCashRefundReceived) {
+        throw AppError.badRequest(
+          preReturnSummary.remainingDuePaisa > 0
+            ? `দেনা সমন্বয়ের পর সর্বোচ্চ ৳ ${(maxCashRefundReceived / 100).toFixed(2)} নগদ ফেরত নেওয়া যাবে`
+            : `রিটার্ন মূল্যের (৳ ${(totalCreditPaisa / 100).toFixed(2)}) বেশি নগদ ফেরত নেওয়া যাবে না`
+        );
+      }
+
       const isFullReturn = purchase.items.every((item) => {
         const origQty = Number(item.displayQuantity);
         const returned =
-          (alreadyReturnedMap.get(item.id) ?? 0) +
+          (preReturnSummary.itemSummaries.get(item.id)
+            ?.returnedDisplayQuantity ?? 0) +
           (newReturnByItem.get(item.id) ?? 0);
         return returned >= origQty - 1e-6;
       });
 
+      const cappedCashReceived = input.refundReceivedPaisa;
+      const netGrandAfterReturn = isFullReturn
+        ? 0
+        : Math.max(0, preReturnSummary.netGrandTotalPaisa - totalCreditPaisa);
+      const netPaidAfterReturn = Math.max(
+        0,
+        preReturnSummary.rawNetPaidPaisa - cappedCashReceived
+      );
+      const nextPaymentStatus = derivePaymentStatus(
+        netGrandAfterReturn,
+        netPaidAfterReturn
+      );
+
       const updatedPurchase = await tx.purchase.update({
         where: { id: purchase.id },
-        data: { status: isFullReturn ? 'returned' : 'partial_return' },
+        data: {
+          status: isFullReturn ? 'returned' : 'partial_return',
+          paymentStatus: nextPaymentStatus,
+        },
       });
-
-      const cappedCashReceived = Math.min(
-        input.refundReceivedPaisa,
-        totalCreditPaisa
-      );
 
       if (totalCreditPaisa > 0) {
         await tx.ledgerEntry.create({

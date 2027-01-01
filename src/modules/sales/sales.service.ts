@@ -14,7 +14,8 @@ import { normalizeDigitsToEnglish } from '../../common/utils/digits';
 import {
   allocateInvoicePayments,
   buildInvoiceFilterWhere,
-  computeReturnedDisplayByItemId,
+  computeInvoiceNetSummary,
+  loadInvoiceReturnContext,
 } from '../../common/utils/invoice.utils';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { prisma } from '../../config/prisma';
@@ -76,11 +77,51 @@ export const salesService = {
       }),
     ]);
 
-    const items = rawItems.map((sale) => ({
-      ...sale,
-      duePaisa: Math.max(0, sale.grandTotalPaisa - sale.paidPaisa),
-      itemCount: sale._count.items,
-    }));
+    const partialReturnIds = rawItems
+      .filter((s) => s.status === 'partial_return')
+      .map((s) => s.id);
+
+    const [partialSaleItems, returnCtx] = await Promise.all([
+      partialReturnIds.length > 0
+        ? prisma.saleItem.findMany({
+            where: { saleId: { in: partialReturnIds }, deletedAt: null },
+          })
+        : Promise.resolve([]),
+      loadInvoiceReturnContext(prisma, shopId, 'sale_return', partialReturnIds),
+    ]);
+
+    const itemsBySaleId = new Map<string, typeof partialSaleItems>();
+    for (const item of partialSaleItems) {
+      const list = itemsBySaleId.get(item.saleId) ?? [];
+      list.push(item);
+      itemsBySaleId.set(item.saleId, list);
+    }
+
+    const items = rawItems.map((sale) => {
+      let duePaisa =
+        sale.status === 'void' || sale.status === 'returned'
+          ? 0
+          : Math.max(0, sale.grandTotalPaisa - sale.paidPaisa);
+
+      if (sale.status === 'partial_return') {
+        const net = computeInvoiceNetSummary({
+          items: itemsBySaleId.get(sale.id) ?? [],
+          subtotalPaisa: sale.subtotalPaisa,
+          grandTotalPaisa: sale.grandTotalPaisa,
+          paidPaisa: sale.paidPaisa,
+          status: sale.status,
+          returnMovements: returnCtx.movementsByRefId.get(sale.id) ?? [],
+          cashRefundedPaisa: returnCtx.cashRefundByRefId.get(sale.id) ?? 0,
+        });
+        duePaisa = net.remainingDuePaisa;
+      }
+
+      return {
+        ...sale,
+        duePaisa,
+        itemCount: sale._count.items,
+      };
+    });
 
     return { items, meta: buildPaginationMeta(query.page, query.limit, total) };
   },
@@ -119,21 +160,33 @@ export const salesService = {
       }),
     ]);
 
-    const returnedByItem = computeReturnedDisplayByItemId(
-      sale.items,
-      returnMovements
-    );
+    const cashRefundedPaisa = payments
+      .filter((p) => p.referenceType === 'sale_return' && p.direction === 'out')
+      .reduce((sum, p) => sum + p.amountPaisa, 0);
+
+    const netSummary = computeInvoiceNetSummary({
+      items: sale.items,
+      subtotalPaisa: sale.subtotalPaisa,
+      grandTotalPaisa: sale.grandTotalPaisa,
+      paidPaisa: sale.paidPaisa,
+      status: sale.status,
+      returnMovements,
+      cashRefundedPaisa,
+    });
 
     return {
       ...sale,
-      duePaisa: Math.max(0, sale.grandTotalPaisa - sale.paidPaisa),
+      duePaisa: netSummary.remainingDuePaisa,
+      returnedValuePaisa: netSummary.returnedValuePaisa,
+      cashRefundedPaisa: netSummary.cashRefundedPaisa,
       itemCount: sale.items.length,
       items: sale.items.map((item) => ({
         ...item,
         baseQuantity: Number(item.baseQuantity),
         displayQuantity: Number(item.displayQuantity),
         conversionFactor: Number(item.conversionFactor),
-        returnedDisplayQuantity: returnedByItem.get(item.id) ?? 0,
+        returnedDisplayQuantity:
+          netSummary.itemSummaries.get(item.id)?.returnedDisplayQuantity ?? 0,
       })),
       payments,
     };
@@ -429,27 +482,65 @@ export const salesService = {
     return prisma.$transaction(async (tx) => {
       const sale = await tx.sale.findFirst({
         where: { id: saleId, shopId, deletedAt: null },
-        include: { customer: { select: { id: true, name: true } } },
+        include: {
+          customer: { select: { id: true, name: true } },
+          items: { where: { deletedAt: null } },
+        },
       });
       if (!sale) {
         throw AppError.notFound('বিক্রয় চালান পাওয়া যায়নি');
       }
-      if (sale.status === 'void') {
-        throw AppError.conflict('বাতিল চালানে পেমেন্ট আদায় করা যাবে না');
+      if (sale.status === 'void' || sale.status === 'returned') {
+        throw AppError.conflict('রিটার্ন বা বাতিল চালানে পেমেন্ট আদায় করা যাবে না');
       }
 
-      const remainingDue = Math.max(0, sale.grandTotalPaisa - sale.paidPaisa);
-      if (remainingDue <= 0) {
+      const returnCtx = await loadInvoiceReturnContext(
+        tx,
+        shopId,
+        'sale_return',
+        sale.status === 'partial_return' ? [sale.id] : []
+      );
+      const netSummary = computeInvoiceNetSummary({
+        items: sale.items,
+        subtotalPaisa: sale.subtotalPaisa,
+        grandTotalPaisa: sale.grandTotalPaisa,
+        paidPaisa: sale.paidPaisa,
+        status: sale.status,
+        returnMovements: returnCtx.movementsByRefId.get(sale.id) ?? [],
+        cashRefundedPaisa: returnCtx.cashRefundByRefId.get(sale.id) ?? 0,
+      });
+
+      let maxCollectible = netSummary.remainingDuePaisa;
+      if (sale.customerId) {
+        const ledgerAgg = await tx.ledgerEntry.aggregate({
+          where: {
+            shopId,
+            partyType: 'customer',
+            partyId: sale.customerId,
+            deletedAt: null,
+          },
+          _sum: { debitPaisa: true, creditPaisa: true },
+        });
+        const customerNetDue = Math.max(
+          0,
+          (ledgerAgg._sum.debitPaisa ?? 0) - (ledgerAgg._sum.creditPaisa ?? 0)
+        );
+        maxCollectible = Math.min(maxCollectible, customerNetDue);
+      }
+
+      if (maxCollectible <= 0) {
         throw AppError.badRequest('এই চালানে কোনো বকেয়া নেই');
       }
-      if (input.amountPaisa > remainingDue) {
-        throw AppError.badRequest('বকেয়ার চেয়ে বেশি টাকা আদায় করা যাবে না');
+      if (input.amountPaisa > maxCollectible) {
+        throw AppError.badRequest(
+          `বকেয়ার (৳ ${(maxCollectible / 100).toFixed(2)}) চেয়ে বেশি টাকা আদায় করা যাবে না`
+        );
       }
 
       const nextPaid = sale.paidPaisa + input.amountPaisa;
       const nextPaymentStatus = derivePaymentStatus(
-        sale.grandTotalPaisa,
-        nextPaid
+        netSummary.netGrandTotalPaisa,
+        netSummary.rawNetPaidPaisa + input.amountPaisa
       );
       const now = new Date();
       const noteText =
@@ -550,19 +641,24 @@ export const salesService = {
         throw AppError.conflict('এই চালান ইতোমধ্যেই সম্পূর্ণ রিটার্ন বা বাতিল করা হয়েছে');
       }
 
-      const priorReturnMovements = await tx.stockMovement.findMany({
-        where: {
-          shopId,
-          referenceType: 'sale_return',
-          referenceId: sale.id,
-          deletedAt: null,
-        },
-        select: { productId: true, variantId: true, quantityDelta: true },
-      });
-      const alreadyReturnedMap = computeReturnedDisplayByItemId(
-        sale.items,
-        priorReturnMovements
+      const priorCtx = await loadInvoiceReturnContext(
+        tx,
+        shopId,
+        'sale_return',
+        [sale.id]
       );
+      const priorMovements = priorCtx.movementsByRefId.get(sale.id) ?? [];
+      const priorCashRefunded = priorCtx.cashRefundByRefId.get(sale.id) ?? 0;
+
+      const preReturnSummary = computeInvoiceNetSummary({
+        items: sale.items,
+        subtotalPaisa: sale.subtotalPaisa,
+        grandTotalPaisa: sale.grandTotalPaisa,
+        paidPaisa: sale.paidPaisa,
+        status: sale.status,
+        returnMovements: priorMovements,
+        cashRefundedPaisa: priorCashRefunded,
+      });
 
       let totalCreditPaisa = 0;
       const now = new Date();
@@ -576,7 +672,9 @@ export const salesService = {
           throw AppError.badRequest('রিটার্ন আইটেমটি এই চালানে নেই');
         }
         const origQty = Number(saleItem.displayQuantity);
-        const alreadyReturned = alreadyReturnedMap.get(saleItem.id) ?? 0;
+        const alreadyReturned =
+          preReturnSummary.itemSummaries.get(saleItem.id)
+            ?.returnedDisplayQuantity ?? 0;
         const pendingAdd = newReturnByItem.get(saleItem.id) ?? 0;
         const remainingReturnable = Math.max(
           0,
@@ -622,20 +720,47 @@ export const salesService = {
         });
       }
 
+      const maxCashRefund = Math.min(
+        totalCreditPaisa,
+        Math.max(0, totalCreditPaisa - preReturnSummary.remainingDuePaisa)
+      );
+      if (input.refundPaisa > maxCashRefund) {
+        throw AppError.badRequest(
+          preReturnSummary.remainingDuePaisa > 0
+            ? `বকেয়া সমন্বয়ের পর সর্বোচ্চ ৳ ${(maxCashRefund / 100).toFixed(2)} নগদ ফেরত দেওয়া যাবে`
+            : `রিটার্ন মূল্যের (৳ ${(totalCreditPaisa / 100).toFixed(2)}) বেশি নগদ ফেরত দেওয়া যাবে না`
+        );
+      }
+
       const isFullReturn = sale.items.every((item) => {
         const origQty = Number(item.displayQuantity);
         const returned =
-          (alreadyReturnedMap.get(item.id) ?? 0) +
+          (preReturnSummary.itemSummaries.get(item.id)
+            ?.returnedDisplayQuantity ?? 0) +
           (newReturnByItem.get(item.id) ?? 0);
         return returned >= origQty - 1e-6;
       });
 
+      const cappedCashRefund = input.refundPaisa;
+      const netGrandAfterReturn = isFullReturn
+        ? 0
+        : Math.max(0, preReturnSummary.netGrandTotalPaisa - totalCreditPaisa);
+      const netPaidAfterReturn = Math.max(
+        0,
+        preReturnSummary.rawNetPaidPaisa - cappedCashRefund
+      );
+      const nextPaymentStatus = derivePaymentStatus(
+        netGrandAfterReturn,
+        netPaidAfterReturn
+      );
+
       const updatedSale = await tx.sale.update({
         where: { id: sale.id },
-        data: { status: isFullReturn ? 'returned' : 'partial_return' },
+        data: {
+          status: isFullReturn ? 'returned' : 'partial_return',
+          paymentStatus: nextPaymentStatus,
+        },
       });
-
-      const cappedCashRefund = Math.min(input.refundPaisa, totalCreditPaisa);
 
       if (sale.customerId && totalCreditPaisa > 0) {
         await tx.ledgerEntry.create({

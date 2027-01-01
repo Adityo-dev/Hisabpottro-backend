@@ -1,6 +1,7 @@
 import express, { Router } from 'express';
 
 import { authenticate } from '../../common/middleware/authenticate';
+import { requireIdempotency } from '../../common/middleware/idempotency';
 import { voiceRateLimiter } from '../../common/middleware/rateLimiter';
 import { validateBody } from '../../common/middleware/validate';
 import { voiceController } from './voice.controller';
@@ -32,6 +33,7 @@ router.post(
 router.post(
   '/execute',
   validateBody(executeVoiceSchema),
+  requireIdempotency,
   voiceController.execute
 );
 

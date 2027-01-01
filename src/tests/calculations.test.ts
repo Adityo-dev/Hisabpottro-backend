@@ -24,6 +24,7 @@ import {
   normalizeDigitsToEnglish,
 } from '../common/utils/digits';
 import { isTrustedCloudinaryUrl } from '../config/cloudinary';
+import { env } from '../config/env';
 
 describe('Financial & Inventory Calculations', () => {
   it('computes invoice totals with line discount, order percent discount, VAT, and taka rounding', () => {
@@ -125,16 +126,26 @@ describe('Bengali Normalization & Trusted Media URLs', () => {
   });
 
   it('accepts only HTTPS res.cloudinary.com URLs', () => {
+    const allowedCloud = env.CLOUDINARY_CLOUD_NAME || 'demo';
     expect(
       isTrustedCloudinaryUrl(
-        'https://res.cloudinary.com/demo/image/upload/v1/sample.webp'
+        `https://res.cloudinary.com/${allowedCloud}/image/upload/v1/sample.webp`
       )
     ).toBe(true);
     expect(
-      isTrustedCloudinaryUrl('http://res.cloudinary.com/demo/image/upload/a.png')
+      isTrustedCloudinaryUrl(
+        `http://res.cloudinary.com/${allowedCloud}/image/upload/a.png`
+      )
     ).toBe(false);
     expect(isTrustedCloudinaryUrl('https://evil.example.com/payload.png')).toBe(
       false
     );
+    if (env.CLOUDINARY_CLOUD_NAME) {
+      expect(
+        isTrustedCloudinaryUrl(
+          'https://res.cloudinary.com/__untrusted_other_cloud__/image/upload/a.png'
+        )
+      ).toBe(false);
+    }
   });
 });

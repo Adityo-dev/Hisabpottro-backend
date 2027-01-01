@@ -306,6 +306,28 @@ export function buildPendingProposal(params: {
 
     const amountText = formatPaisa(amountPaisa, locale);
     if (kind === 'collect_due') {
+      if (matchedCustomer.currentDuePaisa <= 0) {
+        return {
+          intent: 'customer_due',
+          recognizedText,
+          replyText: isBn
+            ? `কাস্টমার "${matchedCustomer.name}"-এর কোনো বকেয়া পাওনা নেই।`
+            : `Customer "${matchedCustomer.name}" has no outstanding due.`,
+          source,
+          pendingAction: null,
+        };
+      }
+      if (amountPaisa > matchedCustomer.currentDuePaisa) {
+        return {
+          intent: 'customer_due',
+          recognizedText,
+          replyText: isBn
+            ? `"${matchedCustomer.name}"-এর বর্তমান বকেয়া ${formatPaisa(matchedCustomer.currentDuePaisa, 'bn')} — এর চেয়ে বেশি (${amountText}) আদায় করা যাবে না।`
+            : `Customer "${matchedCustomer.name}" owes ${formatPaisa(matchedCustomer.currentDuePaisa, 'en')} — cannot collect ${amountText}.`,
+          source,
+          pendingAction: null,
+        };
+      }
       const methodLabel = METHOD_LABELS[paymentMethod][locale];
       return {
         intent: 'collect_due',
@@ -386,6 +408,28 @@ export function buildPendingProposal(params: {
   }
 
   const amountText = formatPaisa(amountPaisa, locale);
+  if (matchedSupplier.currentPayablePaisa <= 0) {
+    return {
+      intent: 'supplier_payable',
+      recognizedText,
+      replyText: isBn
+        ? `সাপ্লায়ার "${matchedSupplier.companyName}"-এর কাছে কোনো বকেয়া দেনা নেই।`
+        : `No payable due remaining for supplier "${matchedSupplier.companyName}".`,
+      source,
+      pendingAction: null,
+    };
+  }
+  if (amountPaisa > matchedSupplier.currentPayablePaisa) {
+    return {
+      intent: 'supplier_payable',
+      recognizedText,
+      replyText: isBn
+        ? `"${matchedSupplier.companyName}"-এর বর্তমান দেনা ${formatPaisa(matchedSupplier.currentPayablePaisa, 'bn')} — এর চেয়ে বেশি (${amountText}) পরিশোধ করা যাবে না।`
+        : `Payable to "${matchedSupplier.companyName}" is ${formatPaisa(matchedSupplier.currentPayablePaisa, 'en')} — cannot pay ${amountText}.`,
+      source,
+      pendingAction: null,
+    };
+  }
   const methodLabel = METHOD_LABELS[paymentMethod][locale];
   return {
     intent: 'pay_supplier',

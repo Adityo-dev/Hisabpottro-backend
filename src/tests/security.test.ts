@@ -7,8 +7,15 @@ const { prismaMock } = vi.hoisted(() => ({
     $queryRaw: vi.fn(),
     $connect: vi.fn(),
     $disconnect: vi.fn(),
+    $transaction: vi.fn(),
     user: {
       findFirst: vi.fn(),
+    },
+    cashbookEntry: {
+      create: vi.fn(),
+    },
+    auditLog: {
+      create: vi.fn(),
     },
   },
 }));
@@ -19,6 +26,7 @@ vi.mock('../config/prisma', () => ({
 }));
 
 import { createApp } from '../app';
+import { clearIdempotencyStore } from '../common/middleware/idempotency';
 import { env } from '../config/env';
 
 function signTestAccessToken(params: {
@@ -197,5 +205,109 @@ describe('Security, Authentication, RBAC & Validation Middleware', () => {
 
     expect(res.status).toBe(403);
     expect(res.body.error.code).toBe('FORBIDDEN');
+  });
+
+  it('enforces Idempotency-Key replay, payload conflict check, format validation, and tenant scoping', async () => {
+    clearIdempotencyStore();
+    prismaMock.$transaction.mockImplementation(
+      async (fn: (tx: typeof prismaMock) => Promise<unknown>) => fn(prismaMock)
+    );
+    prismaMock.user.findFirst.mockResolvedValue({
+      id: userId,
+      shopId,
+      role: 'owner',
+      tokenVersion: 0,
+    });
+    prismaMock.cashbookEntry.create.mockResolvedValue({
+      id: 'cb-idem-1',
+      shopId,
+      entryType: 'CASH_IN',
+      paymentMethod: 'cash',
+      amountPaisa: 50000,
+      categoryLabel: 'ক্যাশ ইন',
+      note: null,
+      entryAt: new Date('2027-01-01T10:00:00.000Z'),
+    });
+
+    const ownerToken = signTestAccessToken({
+      userId,
+      shopId,
+      role: 'owner',
+      tokenVersion: 0,
+    });
+    const idemKey = 'idem-cashbook-12345678';
+    const payload = {
+      entryType: 'CASH_IN',
+      paymentMethod: 'cash',
+      amountPaisa: 50000,
+      categoryLabel: 'ক্যাশ ইন',
+    };
+
+    const first = await request(app)
+      .post('/api/v1/cashbook')
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('Idempotency-Key', idemKey)
+      .send(payload);
+    expect(first.status).toBe(201);
+    expect(first.headers['x-idempotent-replayed']).toBeUndefined();
+    expect(prismaMock.cashbookEntry.create).toHaveBeenCalledTimes(1);
+
+    const replay = await request(app)
+      .post('/api/v1/cashbook')
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('Idempotency-Key', idemKey)
+      .send(payload);
+    expect(replay.status).toBe(201);
+    expect(replay.headers['x-idempotent-replayed']).toBe('true');
+    expect(replay.body.data.id).toBe('cb-idem-1');
+    expect(prismaMock.cashbookEntry.create).toHaveBeenCalledTimes(1);
+
+    const conflict = await request(app)
+      .post('/api/v1/cashbook')
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('Idempotency-Key', idemKey)
+      .send({ ...payload, amountPaisa: 99900 });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.error.code).toBe('CONFLICT');
+
+    const badFormat = await request(app)
+      .post('/api/v1/cashbook')
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .set('Idempotency-Key', 'bad')
+      .send(payload);
+    expect(badFormat.status).toBe(400);
+
+    const otherShopId = '22222222-2222-4222-8222-222222222222';
+    const otherUserId = '20000000-0000-4000-8000-000000000099';
+    prismaMock.user.findFirst.mockResolvedValueOnce({
+      id: otherUserId,
+      shopId: otherShopId,
+      role: 'owner',
+      tokenVersion: 0,
+    });
+    prismaMock.cashbookEntry.create.mockResolvedValueOnce({
+      id: 'cb-idem-other-shop',
+      shopId: otherShopId,
+      entryType: 'CASH_IN',
+      paymentMethod: 'cash',
+      amountPaisa: 50000,
+      categoryLabel: 'ক্যাশ ইন',
+      note: null,
+      entryAt: new Date('2027-01-01T10:00:00.000Z'),
+    });
+    const otherShopToken = signTestAccessToken({
+      userId: otherUserId,
+      shopId: otherShopId,
+      role: 'owner',
+      tokenVersion: 0,
+    });
+    const otherShopRes = await request(app)
+      .post('/api/v1/cashbook')
+      .set('Authorization', `Bearer ${otherShopToken}`)
+      .set('Idempotency-Key', idemKey)
+      .send(payload);
+    expect(otherShopRes.status).toBe(201);
+    expect(otherShopRes.body.data.id).toBe('cb-idem-other-shop');
+    expect(prismaMock.cashbookEntry.create).toHaveBeenCalledTimes(2);
   });
 });

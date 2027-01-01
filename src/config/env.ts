@@ -56,6 +56,17 @@ const envSchema = z
           message: 'Production JWT secrets must not use development defaults',
         });
       }
+      const origins = val.CORS_ORIGINS.split(',')
+        .map((o) => o.trim())
+        .filter(Boolean);
+      if (origins.length === 0 || origins.includes('*')) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['CORS_ORIGINS'],
+          message:
+            'Production CORS_ORIGINS must specify explicit trusted origins without wildcards',
+        });
+      }
       if (
         !val.DATABASE_URL.startsWith('postgresql://') &&
         !val.DATABASE_URL.startsWith('postgres://')

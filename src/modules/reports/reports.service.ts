@@ -22,6 +22,10 @@ import {
   getPresetDateRange,
   resolveDateRange,
 } from '../../common/utils/dateRange.utils';
+import {
+  computeInvoiceNetSummary,
+  loadInvoiceReturnContext,
+} from '../../common/utils/invoice.utils';
 import { prisma } from '../../config/prisma';
 import type { ProfitLossQueryInput } from './reports.schema';
 
@@ -36,19 +40,76 @@ const ALL_PAYMENT_METHODS: readonly PaymentMethod[] = [
 ];
 
 interface SaleAggregationInput {
+  readonly id?: string;
+  readonly subtotalPaisa?: number;
   readonly grandTotalPaisa: number;
   readonly paidPaisa: number;
+  readonly status?: string;
   readonly items: readonly {
+    readonly id?: string;
     readonly productId: string;
+    readonly variantId?: string | null;
     readonly productName: string;
     readonly baseQuantity: Decimal | number;
-    readonly costPricePaisa: number;
+    readonly displayQuantity?: Decimal | number;
+    readonly conversionFactor?: Decimal | number;
+    readonly costPricePaisa?: number;
     readonly netTotalPaisa: number;
     readonly product?: { readonly baseUnit: string } | null;
   }[];
 }
 
-function aggregateSalesPerformance(sales: readonly SaleAggregationInput[]) {
+type ReturnCtx = Awaited<ReturnType<typeof loadInvoiceReturnContext>>;
+
+async function fetchSaleReturnContextIfNeeded(
+  shopId: string,
+  sales: readonly { readonly id?: string; readonly status?: string }[]
+): Promise<ReturnCtx | undefined> {
+  const partialIds = sales
+    .filter((s): s is { readonly id: string; readonly status: string } =>
+      Boolean(s.id && s.status === 'partial_return')
+    )
+    .map((s) => s.id);
+  if (partialIds.length === 0) return undefined;
+  return loadInvoiceReturnContext(prisma, shopId, 'sale_return', partialIds);
+}
+
+function getEffectiveSaleStats(
+  sale: SaleAggregationInput,
+  returnCtx?: ReturnCtx
+) {
+  if (
+    sale.id &&
+    sale.status === 'partial_return' &&
+    returnCtx &&
+    sale.items.every((i) => i.id !== undefined && i.displayQuantity !== undefined)
+  ) {
+    const net = computeInvoiceNetSummary({
+      items: sale.items.map((i) => ({
+        id: i.id!,
+        productId: i.productId,
+        variantId: i.variantId ?? null,
+        baseQuantity: i.baseQuantity,
+        displayQuantity: i.displayQuantity!,
+        conversionFactor: i.conversionFactor ?? 1,
+        netTotalPaisa: i.netTotalPaisa,
+      })),
+      subtotalPaisa: sale.subtotalPaisa ?? sale.grandTotalPaisa,
+      grandTotalPaisa: sale.grandTotalPaisa,
+      paidPaisa: sale.paidPaisa,
+      status: sale.status,
+      returnMovements: returnCtx.movementsByRefId.get(sale.id) ?? [],
+      cashRefundedPaisa: returnCtx.cashRefundByRefId.get(sale.id) ?? 0,
+    });
+    return net;
+  }
+  return null;
+}
+
+function aggregateSalesPerformance(
+  sales: readonly SaleAggregationInput[],
+  returnCtx?: ReturnCtx
+) {
   let totalSalesPaisa = 0;
   let totalCollectedPaisa = 0;
   let totalDuePaisa = 0;
@@ -67,14 +128,29 @@ function aggregateSalesPerformance(sales: readonly SaleAggregationInput[]) {
   >();
 
   for (const sale of sales) {
-    totalSalesPaisa += sale.grandTotalPaisa;
-    totalCollectedPaisa += Math.min(sale.paidPaisa, sale.grandTotalPaisa);
-    totalDuePaisa += calculateDueAmountPaisa(sale.grandTotalPaisa, sale.paidPaisa);
+    const netSummary = getEffectiveSaleStats(sale, returnCtx);
+    if (netSummary) {
+      totalSalesPaisa += netSummary.netGrandTotalPaisa;
+      totalCollectedPaisa += netSummary.netCollectedPaisa;
+      totalDuePaisa += netSummary.remainingDuePaisa;
+    } else {
+      totalSalesPaisa += sale.grandTotalPaisa;
+      totalCollectedPaisa += Math.min(sale.paidPaisa, sale.grandTotalPaisa);
+      totalDuePaisa += calculateDueAmountPaisa(
+        sale.grandTotalPaisa,
+        sale.paidPaisa
+      );
+    }
 
     for (const item of sale.items) {
-      const qty = Math.max(0, Number(item.baseQuantity));
+      const itemNet = netSummary?.itemSummaries.get(item.id ?? '');
+      const qty = Math.max(
+        0,
+        itemNet ? itemNet.netBaseQuantity : Number(item.baseQuantity)
+      );
+      const itemRevenue = itemNet ? itemNet.netRevenuePaisa : item.netTotalPaisa;
       const itemCogs = roundToPaisa(
-        new Decimal(Math.max(0, item.costPricePaisa)).mul(qty)
+        new Decimal(Math.max(0, item.costPricePaisa ?? 0)).mul(qty)
       );
       totalCogsPaisa += itemCogs;
 
@@ -84,7 +160,7 @@ function aggregateSalesPerformance(sales: readonly SaleAggregationInput[]) {
           .plus(qty)
           .toDecimalPlaces(4)
           .toNumber();
-        existing.revenuePaisa += item.netTotalPaisa;
+        existing.revenuePaisa += itemRevenue;
         existing.cogsPaisa += itemCogs;
       } else {
         productPerformanceMap.set(item.productId, {
@@ -92,7 +168,7 @@ function aggregateSalesPerformance(sales: readonly SaleAggregationInput[]) {
           productName: item.productName,
           baseUnit: item.product?.baseUnit ?? 'পিস',
           quantitySold: qty,
-          revenuePaisa: item.netTotalPaisa,
+          revenuePaisa: itemRevenue,
           cogsPaisa: itemCogs,
         });
       }
@@ -207,14 +283,21 @@ async function computePeriodFinancials(
           soldAt: { gte: start, lte: end },
         },
         select: {
+          id: true,
+          subtotalPaisa: true,
           grandTotalPaisa: true,
           paidPaisa: true,
+          status: true,
           items: {
             where: { deletedAt: null },
             select: {
+              id: true,
               productId: true,
+              variantId: true,
               productName: true,
               baseQuantity: true,
+              displayQuantity: true,
+              conversionFactor: true,
               costPricePaisa: true,
               netTotalPaisa: true,
               product: { select: { baseUnit: true } },
@@ -264,13 +347,14 @@ async function computePeriodFinancials(
       }),
     ]);
 
+  const saleReturnCtx = await fetchSaleReturnContextIfNeeded(shopId, sales);
   const {
     totalSalesPaisa,
     totalCollectedPaisa,
     totalDuePaisa,
     totalCogsPaisa,
     productPerformanceMap,
-  } = aggregateSalesPerformance(sales);
+  } = aggregateSalesPerformance(sales, saleReturnCtx);
 
   const { totalExpensesPaisa, expenseByCategory } =
     summarizeExpensesByCategory(expenses);
@@ -392,13 +476,21 @@ export const reportsService = {
         },
         select: {
           id: true,
+          subtotalPaisa: true,
           grandTotalPaisa: true,
           paidPaisa: true,
+          status: true,
           items: {
             where: { deletedAt: null },
             select: {
+              id: true,
+              productId: true,
+              variantId: true,
               baseQuantity: true,
+              displayQuantity: true,
+              conversionFactor: true,
               costPricePaisa: true,
+              netTotalPaisa: true,
             },
           },
         },
@@ -429,7 +521,26 @@ export const reportsService = {
           status: { in: ['completed', 'partial_return'] },
           soldAt: { gte: chartStart, lte: chartEnd },
         },
-        select: { soldAt: true, grandTotalPaisa: true },
+        select: {
+          id: true,
+          soldAt: true,
+          subtotalPaisa: true,
+          grandTotalPaisa: true,
+          paidPaisa: true,
+          status: true,
+          items: {
+            where: { deletedAt: null },
+            select: {
+              id: true,
+              productId: true,
+              variantId: true,
+              baseQuantity: true,
+              displayQuantity: true,
+              conversionFactor: true,
+              netTotalPaisa: true,
+            },
+          },
+        },
       }),
       prisma.expense.findMany({
         where: {
@@ -530,23 +641,41 @@ export const reportsService = {
       }),
     ]);
 
+    const dashReturnCtx = await fetchSaleReturnContextIfNeeded(shopId, [
+      ...periodSales,
+      ...chartSales,
+    ]);
+
     let periodSalesPaisa = 0;
     let periodCollectedPaisa = 0;
     let periodDueSalesPaisa = 0;
     let periodCogsPaisa = 0;
 
     for (const sale of periodSales) {
-      periodSalesPaisa += sale.grandTotalPaisa;
-      periodCollectedPaisa += Math.min(sale.paidPaisa, sale.grandTotalPaisa);
-      periodDueSalesPaisa += calculateDueAmountPaisa(
-        sale.grandTotalPaisa,
-        sale.paidPaisa
+      const net = getEffectiveSaleStats(
+        {
+          ...sale,
+          items: sale.items.map((i) => ({ ...i, productName: '' })),
+        },
+        dashReturnCtx
       );
+      if (net) {
+        periodSalesPaisa += net.netGrandTotalPaisa;
+        periodCollectedPaisa += net.netCollectedPaisa;
+        periodDueSalesPaisa += net.remainingDuePaisa;
+      } else {
+        periodSalesPaisa += sale.grandTotalPaisa;
+        periodCollectedPaisa += Math.min(sale.paidPaisa, sale.grandTotalPaisa);
+        periodDueSalesPaisa += calculateDueAmountPaisa(
+          sale.grandTotalPaisa,
+          sale.paidPaisa
+        );
+      }
       for (const item of sale.items) {
+        const netItem = net?.itemSummaries.get(item.id);
+        const qty = netItem ? netItem.netBaseQuantity : Number(item.baseQuantity);
         periodCogsPaisa += roundToPaisa(
-          new Decimal(Math.max(0, item.costPricePaisa)).mul(
-            Math.max(0, Number(item.baseQuantity))
-          )
+          new Decimal(Math.max(0, item.costPricePaisa)).mul(Math.max(0, qty))
         );
       }
     }
@@ -670,7 +799,15 @@ export const reportsService = {
     const salesByDate = new Map<string, number>();
     for (const s of chartSales) {
       const key = format(s.soldAt, 'yyyy-MM-dd');
-      salesByDate.set(key, (salesByDate.get(key) ?? 0) + s.grandTotalPaisa);
+      const net = getEffectiveSaleStats(
+        {
+          ...s,
+          items: s.items.map((i) => ({ ...i, productName: '' })),
+        },
+        dashReturnCtx
+      );
+      const amount = net ? net.netGrandTotalPaisa : s.grandTotalPaisa;
+      salesByDate.set(key, (salesByDate.get(key) ?? 0) + amount);
     }
     const expensesByDate = new Map<string, number>();
     for (const e of chartExpenses) {
@@ -786,14 +923,21 @@ export const reportsService = {
           soldAt: { gte: start, lte: end },
         },
         select: {
+          id: true,
+          subtotalPaisa: true,
           grandTotalPaisa: true,
           paidPaisa: true,
+          status: true,
           items: {
             where: { deletedAt: null },
             select: {
+              id: true,
               productId: true,
+              variantId: true,
               productName: true,
               baseQuantity: true,
+              displayQuantity: true,
+              conversionFactor: true,
               costPricePaisa: true,
               netTotalPaisa: true,
               product: { select: { baseUnit: true } },
@@ -810,9 +954,14 @@ export const reportsService = {
         : Promise.resolve([]),
     ]);
 
-    const { productPerformanceMap } = aggregateSalesPerformance(sales);
-    const soldRows = Array.from(productPerformanceMap.values()).map(
-      (item) => ({
+    const rankReturnCtx = await fetchSaleReturnContextIfNeeded(shopId, sales);
+    const { productPerformanceMap } = aggregateSalesPerformance(
+      sales,
+      rankReturnCtx
+    );
+    const soldRows = Array.from(productPerformanceMap.values())
+      .filter((item) => item.quantitySold > 0)
+      .map((item) => ({
         productId: item.productId,
         productName: item.productName,
         baseUnit: item.baseUnit,
@@ -820,8 +969,7 @@ export const reportsService = {
         revenuePaisa: item.revenuePaisa,
         costPaisa: item.cogsPaisa,
         profitPaisa: item.revenuePaisa - item.cogsPaisa,
-      })
-    );
+      }));
 
     const compareRows = (
       a: (typeof soldRows)[number],
@@ -848,7 +996,7 @@ export const reportsService = {
 
     const sortedSold = [...soldRows].sort(compareRows);
     const unsoldProducts = activeProducts
-      .filter((p) => !productPerformanceMap.has(p.id))
+      .filter((p) => (productPerformanceMap.get(p.id)?.quantitySold ?? 0) <= 0)
       .map((p) => ({
         productId: p.id,
         productName: p.name,
@@ -928,14 +1076,21 @@ export const reportsService = {
           soldAt: { gte: start, lte: end },
         },
         select: {
+          id: true,
+          subtotalPaisa: true,
           grandTotalPaisa: true,
           paidPaisa: true,
+          status: true,
           items: {
             where: { deletedAt: null },
             select: {
+              id: true,
               productId: true,
+              variantId: true,
               productName: true,
               baseQuantity: true,
+              displayQuantity: true,
+              conversionFactor: true,
               costPricePaisa: true,
               netTotalPaisa: true,
               product: { select: { baseUnit: true } },
@@ -982,7 +1137,26 @@ export const reportsService = {
           status: { in: ['completed', 'partial_return'] },
           soldAt: { gte: chartWindowStart, lte: chartWindowEnd },
         },
-        select: { soldAt: true, grandTotalPaisa: true },
+        select: {
+          id: true,
+          soldAt: true,
+          subtotalPaisa: true,
+          grandTotalPaisa: true,
+          paidPaisa: true,
+          status: true,
+          items: {
+            where: { deletedAt: null },
+            select: {
+              id: true,
+              productId: true,
+              variantId: true,
+              baseQuantity: true,
+              displayQuantity: true,
+              conversionFactor: true,
+              netTotalPaisa: true,
+            },
+          },
+        },
       }),
       prisma.expense.findMany({
         where: {
@@ -1027,13 +1201,17 @@ export const reportsService = {
       }),
     ]);
 
+    const overviewReturnCtx = await fetchSaleReturnContextIfNeeded(shopId, [
+      ...sales,
+      ...chartSales,
+    ]);
     const {
       totalSalesPaisa,
       totalCollectedPaisa,
       totalDuePaisa,
       totalCogsPaisa,
       productPerformanceMap,
-    } = aggregateSalesPerformance(sales);
+    } = aggregateSalesPerformance(sales, overviewReturnCtx);
 
     const { totalExpensesPaisa, expenseByCategory } =
       summarizeExpensesByCategory(expenses);
@@ -1069,7 +1247,15 @@ export const reportsService = {
     const chartSalesMap = new Map<string, number>();
     for (const s of chartSales) {
       const k = format(s.soldAt, chartKeyFormat);
-      chartSalesMap.set(k, (chartSalesMap.get(k) ?? 0) + s.grandTotalPaisa);
+      const net = getEffectiveSaleStats(
+        {
+          ...s,
+          items: s.items.map((i) => ({ ...i, productName: '' })),
+        },
+        overviewReturnCtx
+      );
+      const amount = net ? net.netGrandTotalPaisa : s.grandTotalPaisa;
+      chartSalesMap.set(k, (chartSalesMap.get(k) ?? 0) + amount);
     }
     const chartExpMap = new Map<string, number>();
     for (const e of chartExpenses) {
